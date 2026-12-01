@@ -54,8 +54,45 @@ Reading it against the MVP bar (3 dB PSNR over blend, with better SSIM):
 - **zoom: fails on PSNR.** -0.8 dB, though SSIM is better (0.46 vs 0.40). Translating blocks cannot represent scaling; the probe shows matched error stays at 2.4 to 4.0 luma levels per pixel across the clip.
 - **scene_cut: mean is good, the cut is not.** The pairs either side of the cut are pans and score well, but the cut frame itself is 17.8 dB against blend's 20.2.
 
+## Interrogate review and fixes
+
+A pstack interrogate pass (3 adversaries, 2 on Sonnet and 1 on Opus) found five problems in this backend. Each was reproduced before fixing:
+
+1. **Zoom: the coarse level was wrong and finer levels could not recover.** Mean endpoint error on zoom frames 0 to 1 was 12.83 px (1.54 px with no pyramid at all). The 2x2 box downsample aliased the fine checker, and each finer level only searched ±4 around the bad guess. Fix: a [1 2 2 1] binomial prefilter before decimation, and a ±8 search around zero at every level as well as ±4 around the coarse guess. Now 2.08 px.
+2. **Reach.** The largest motion found was the coarse radius times 2^(levels-1), about 64 px at 960x540, and past it vectors were confidently wrong. Fix: pyramid down to a 24-pixel short side (one more level). At 256x192, 40 px motion went from no correct interior block to 316 of 384; at 1080p, a 140 px pan at t = 0.5 went from 12.40 dB (below blend's 12.61) to 20.37 dB.
+3. **Small fast objects.** The 3x3 median zeroed a sprite's corner blocks. Fix: the median replaces a vector only if it matches nearly as well (within 10% SAD). An 8 px sprite now gets 8.0 on all 25 blocks. A 16 px sprite is mostly right (19 of 25), and 24 px still fails.
+4. **Frame borders.** Not fixed. Off-frame samples now get zero weight, but the vectors themselves are wrong in the strip that only one frame shows. That strip scores 18.84 dB, against 20.64 dB before this round, because the wider search changed the border vectors. Fixing it needs one-sided flow near the edges.
+5. **No check on t.** `interpolate` now rejects t outside [0, 1], including NaN.
+
+A cross-fade fallback where neither side is consistent was tried and dropped. It helped only the scene-cut frame (19.65 vs 17.45 dB) and lost 0.4 to 3.7 dB on the other four clips.
+
+Cost: the wider search raises CPU time from about 230 ms to about 650 ms per 960x540 frame. That is the reference, not the GPU number, but the GPU port must budget for 2 × 370 SAD candidates per block.
+
+Results after the fixes:
+
+| clip | backend | frames | PSNR mean (dB) | PSNR worst (dB) | SSIM mean | ms mean | ms p95 |
+|---|---|---|---|---|---|---|---|
+| pan | repeat | 12 | 17.79 | 17.79 | -0.0542 | 0.50 | 1.05 |
+| pan | blend | 12 | 19.68 | 19.68 | -0.0276 | 1.52 | 1.94 |
+| pan | flow-cpu | 12 | 30.66 | 30.48 | 0.9146 | 703.57 | 806.35 |
+| particles | repeat | 12 | 23.93 | 23.78 | 0.9722 | 0.50 | 1.14 |
+| particles | blend | 12 | 25.70 | 25.65 | 0.9664 | 1.92 | 2.92 |
+| particles | flow-cpu | 12 | 27.02 | 26.34 | 0.9800 | 632.57 | 771.76 |
+| scene_cut | repeat | 12 | 19.46 | 15.56 | 0.2101 | 0.47 | 0.94 |
+| scene_cut | blend | 12 | 22.67 | 20.17 | 0.3402 | 1.74 | 2.21 |
+| scene_cut | flow-cpu | 12 | 34.78 | 17.45 | 0.9118 | 669.32 | 778.49 |
+| sprite_over_hud | repeat | 12 | 30.34 | 29.85 | 0.9931 | 0.68 | 1.10 |
+| sprite_over_hud | blend | 12 | 33.16 | 32.68 | 0.9927 | 1.81 | 2.35 |
+| sprite_over_hud | flow-cpu | 12 | 37.57 | 36.71 | 0.9965 | 591.44 | 687.83 |
+| zoom | repeat | 12 | 20.77 | 19.61 | 0.3422 | 0.55 | 1.20 |
+| zoom | blend | 12 | 22.92 | 21.26 | 0.3964 | 2.14 | 3.02 |
+| zoom | flow-cpu | 12 | 27.49 | 24.74 | 0.8140 | 650.74 | 719.82 |
+
+Against blend, flow now leads by +11.0 dB (pan), +1.3 dB (particles), +4.4 dB (sprite over HUD) and +4.6 dB (zoom). On scene_cut the mean is +12.1 dB, but the cut frame itself is still 17.45 dB against 20.17 dB.
+
 ## Open items
 
 - Scene cuts need a detector that separates a cut from heavy non-translational motion. Test it on real clips, not on the synthetic cut, which uses the same texture family and is easy to half-match.
-- Small independent movers and zoom need either smaller blocks at the finest level or a per-pixel refinement pass. Candidates 2b (FidelityFX) and 2c (RIFE) should be compared on these two clips before tuning this one.
+- Frame-border strips (finding 4) and sprites moving 24 px or more.
+- Particles are still only +1.3 dB. Compare 2b (FidelityFX) and 2c (RIFE) there before tuning this one further.
 - GPU port of this exact algorithm, verified against this reference on WARP, with GPU timings.

@@ -14,15 +14,20 @@
 //! one-to-one onto compute shaders. This version is the quality reference the
 //! GPU port must match.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
 use super::{Interpolator, same_size};
 use crate::image::RgbaImage;
 
 const BLOCK: usize = 8;
+/// Search around the vector handed down from the coarser level.
 const SEARCH_RADIUS: isize = 4;
-const COARSE_SEARCH_RADIUS: isize = 8;
-const MIN_LEVEL_SIZE: usize = 48;
+/// Search around zero at every level, so a coarse-level mistake (aliasing, a
+/// small object lost in downsampling) never hides a small motion.
+const ZERO_SEARCH_RADIUS: isize = 8;
+const MIN_LEVEL_SIZE: usize = 24;
+/// A median-filtered vector replaces the matched one only if it matches nearly as well.
+const MEDIAN_TOLERANCE: f32 = 1.1;
 /// Extra cost per pixel of vector change, in luma units, so flat areas do not wander.
 const SMOOTHNESS: f32 = 0.5;
 /// Forward-backward disagreement, in pixels, at which a side's weight halves.
@@ -37,6 +42,7 @@ impl Interpolator for BlockFlow {
 
     fn interpolate(&mut self, previous: &RgbaImage, next: &RgbaImage, t: f32) -> Result<RgbaImage> {
         same_size(previous, next)?;
+        ensure!((0.0..=1.0).contains(&t), "t must be in [0, 1], got {t}");
         let a = Pyramid::new(Plane::luma(previous));
         let b = Pyramid::new(Plane::luma(next));
         let forward = estimate(&a, &b);
@@ -69,13 +75,21 @@ impl Plane {
         }
     }
 
+    /// Halves the size after a [1 2 1] binomial blur in each direction. Plain 2x2
+    /// averaging aliases fine detail into patterns that move the wrong way.
     fn downsample(&self) -> Self {
         let (width, height) = (self.width / 2, self.height / 2);
         let mut data = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                let at = |dx, dy| self.data[(2 * y + dy) * self.width + 2 * x + dx];
-                data.push((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) * 0.25);
+                let (cx, cy) = (2 * x as isize, 2 * y as isize);
+                let mut sum = 0.0;
+                for (dy, wy) in [(-1isize, 1.0f32), (0, 2.0), (1, 2.0), (2, 1.0)] {
+                    for (dx, wx) in [(-1isize, 1.0f32), (0, 2.0), (1, 2.0), (2, 1.0)] {
+                        sum += wx * wy * self.get(cx + dx, cy + dy);
+                    }
+                }
+                data.push(sum / 36.0);
             }
         }
         Self {
@@ -83,6 +97,15 @@ impl Plane {
             height,
             data,
         }
+    }
+
+    fn sample(&self, x: f32, y: f32) -> f32 {
+        let (x0, y0) = (x.floor(), y.floor());
+        let (wx, wy) = (x - x0, y - y0);
+        let (x0, y0) = (x0 as isize, y0 as isize);
+        let top = self.get(x0, y0) * (1.0 - wx) + self.get(x0 + 1, y0) * wx;
+        let bottom = self.get(x0, y0 + 1) * (1.0 - wx) + self.get(x0 + 1, y0 + 1) * wx;
+        top * (1.0 - wy) + bottom * wy
     }
 
     fn get(&self, x: isize, y: isize) -> f32 {
@@ -147,13 +170,13 @@ fn estimate(from: &Pyramid, to: &Pyramid) -> FlowField {
     let mut prior: Option<FlowField> = None;
     for level in (0..from.levels.len()).rev() {
         let finest = level == 0;
-        let field = match_blocks(
-            &from.levels[level],
-            &to.levels[level],
-            prior.as_ref(),
-            finest,
-        );
-        prior = Some(if finest { median3x3(&field) } else { field });
+        let (from, to) = (&from.levels[level], &to.levels[level]);
+        let field = match_blocks(from, to, prior.as_ref(), finest);
+        prior = Some(if finest {
+            median_where_it_fits(&field, from, to)
+        } else {
+            field
+        });
     }
     prior.unwrap()
 }
@@ -161,11 +184,6 @@ fn estimate(from: &Pyramid, to: &Pyramid) -> FlowField {
 fn match_blocks(from: &Plane, to: &Plane, prior: Option<&FlowField>, subpixel: bool) -> FlowField {
     let cols = from.width.div_ceil(BLOCK);
     let rows = from.height.div_ceil(BLOCK);
-    let radius = if prior.is_some() {
-        SEARCH_RADIUS
-    } else {
-        COARSE_SEARCH_RADIUS
-    };
     let half = BLOCK as f32 / 2.0;
     let mut vectors = Vec::with_capacity(cols * rows);
 
@@ -179,19 +197,32 @@ fn match_blocks(from: &Plane, to: &Plane, prior: Option<&FlowField>, subpixel: b
             });
             let (gx, gy) = (guess[0].round() as isize, guess[1].round() as isize);
             let sad = |dx: isize, dy: isize| block_sad(from, to, x0, y0, dx, dy);
+            // Leaving both the coarse guess and zero costs a little, so flat areas do not wander.
             let cost = |dx: isize, dy: isize| {
-                sad(dx, dy) + SMOOTHNESS * BLOCK as f32 * ((dx - gx).abs() + (dy - gy).abs()) as f32
+                let from_guess = (dx - gx).abs() + (dy - gy).abs();
+                let from_zero = dx.abs() + dy.abs();
+                sad(dx, dy) + SMOOTHNESS * BLOCK as f32 * from_guess.min(from_zero) as f32
             };
 
-            // Zero motion is always a candidate and wins ties, so static overlays stay put.
+            // Zero motion is tried first and wins ties, so static overlays stay put.
             let mut best = (0, 0);
             let mut best_cost = sad(0, 0);
-            for dy in gy - radius..=gy + radius {
-                for dx in gx - radius..=gx + radius {
-                    let c = cost(dx, dy);
-                    if c < best_cost {
-                        best_cost = c;
-                        best = (dx, dy);
+            let mut consider = |dx: isize, dy: isize| {
+                let c = cost(dx, dy);
+                if c < best_cost {
+                    best_cost = c;
+                    best = (dx, dy);
+                }
+            };
+            for dy in gy - SEARCH_RADIUS..=gy + SEARCH_RADIUS {
+                for dx in gx - SEARCH_RADIUS..=gx + SEARCH_RADIUS {
+                    consider(dx, dy);
+                }
+            }
+            for dy in -ZERO_SEARCH_RADIUS..=ZERO_SEARCH_RADIUS {
+                for dx in -ZERO_SEARCH_RADIUS..=ZERO_SEARCH_RADIUS {
+                    if (dx - gx).abs() > SEARCH_RADIUS || (dy - gy).abs() > SEARCH_RADIUS {
+                        consider(dx, dy);
                     }
                 }
             }
@@ -214,6 +245,17 @@ fn match_blocks(from: &Plane, to: &Plane, prior: Option<&FlowField>, subpixel: b
     }
 }
 
+/// SAD of a block at a sub-pixel offset, by bilinear sampling of `to`.
+fn block_sad_at(from: &Plane, to: &Plane, x0: isize, y0: isize, v: [f32; 2]) -> f32 {
+    let mut sum = 0.0;
+    for y in y0..y0 + BLOCK as isize {
+        for x in x0..x0 + BLOCK as isize {
+            sum += (from.get(x, y) - to.sample(x as f32 + v[0], y as f32 + v[1])).abs();
+        }
+    }
+    sum
+}
+
 fn block_sad(from: &Plane, to: &Plane, x0: isize, y0: isize, dx: isize, dy: isize) -> f32 {
     let mut sum = 0.0;
     for y in y0..y0 + BLOCK as isize {
@@ -233,7 +275,9 @@ fn parabola(left: f32, centre: f32, right: f32) -> f32 {
     ((left - right) / (2.0 * curvature)).clamp(-0.5, 0.5)
 }
 
-fn median3x3(field: &FlowField) -> FlowField {
+/// A 3x3 median removes isolated outliers, but it also erases small objects that
+/// cover a block or two. Keep the median only where it matches about as well.
+fn median_where_it_fits(field: &FlowField, from: &Plane, to: &Plane) -> FlowField {
     let mut vectors = Vec::with_capacity(field.vectors.len());
     for row in 0..field.rows as isize {
         for col in 0..field.cols as isize {
@@ -249,7 +293,12 @@ fn median3x3(field: &FlowField) -> FlowField {
             }
             xs.sort_by(f32::total_cmp);
             ys.sort_by(f32::total_cmp);
-            vectors.push([xs[4], ys[4]]);
+            let median = [xs[4], ys[4]];
+            let own = field.at(col, row);
+            let (x0, y0) = (col * BLOCK as isize, row * BLOCK as isize);
+            let fits = block_sad_at(from, to, x0, y0, median)
+                <= MEDIAN_TOLERANCE * block_sad_at(from, to, x0, y0, own) + 1.0;
+            vectors.push(if fits { median } else { own });
         }
     }
     FlowField {
@@ -269,6 +318,7 @@ fn warp(
     let (width, height) = (previous.width as usize, previous.height as usize);
     let mut pixels = Vec::with_capacity(width * height * 4);
     let s = 1.0 - t;
+    let (w, h) = (width as f32, height as f32);
     for y in 0..height {
         for x in 0..width {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -287,8 +337,16 @@ fn warp(
 
             let e0 = round_trip_error(forward, backward, q0x, q0y) / CONSISTENCY_SCALE;
             let e1 = round_trip_error(backward, forward, q1x, q1y) / CONSISTENCY_SCALE;
-            let w0 = s / (1.0 + e0 * e0);
-            let w1 = t / (1.0 + e1 * e1);
+            let inside = |x: f32, y: f32| x >= 0.0 && y >= 0.0 && x <= w && y <= h;
+            let (in0, in1) = (inside(q0x, q0y), inside(q1x, q1y));
+            let r0 = 1.0 / (1.0 + e0 * e0);
+            let r1 = 1.0 / (1.0 + e1 * e1);
+            // A side whose source lies off the frame has no data; trust the other one.
+            let (w0, w1) = match (in0, in1) {
+                (true, false) => (1.0, 0.0),
+                (false, true) => (0.0, 1.0),
+                _ => (s * r0, t * r1),
+            };
 
             let c0 = sample_rgba(previous, q0x, q0y);
             let c1 = sample_rgba(next, q1x, q1y);
@@ -412,6 +470,66 @@ mod tests {
     fn half_pixel_motion_is_resolved() {
         let f = interior_mean(&flow_between(&shifted(0.0, 0.0), &shifted(3.5, 0.0)));
         assert!((f[0] - 3.5).abs() < 0.25, "{f:?}");
+    }
+
+    #[test]
+    fn motion_beyond_the_old_reach_is_found_for_most_blocks() {
+        // At 256x192 the old pyramid reached 32 px and found no correct interior block
+        // at 40 px. Now 316 of these 384 are right.
+        let field = flow_between(&shifted(0.0, 0.0), &shifted(40.0, 0.0));
+        let (mut correct, mut total) = (0, 0);
+        for row in 4..field.rows - 4 {
+            for col in 4..field.cols - 4 {
+                let v = field.vectors[row * field.cols + col];
+                correct += usize::from((v[0] - 40.0).abs() < 0.5 && v[1].abs() < 0.5);
+                total += 1;
+            }
+        }
+        assert!(
+            correct * 100 >= total * 75,
+            "{correct} of {total} blocks correct"
+        );
+    }
+
+    #[test]
+    fn a_small_moving_object_keeps_its_vectors_at_its_corners() {
+        // A 24x24 textured square moving 8 px right over a flat background.
+        let frame = |dx: f32| {
+            let (w, h) = (128u32, 96u32);
+            let pixels = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x as f32 + 0.5, y as f32 + 0.5)))
+                .flat_map(|(x, y)| {
+                    let (sx, sy) = (x - 40.0 - dx, y - 40.0);
+                    let [r, g, b] = if (0.0..24.0).contains(&sx) && (0.0..24.0).contains(&sy) {
+                        texture(sx * 3.0, sy * 3.0)
+                    } else {
+                        [60, 60, 60]
+                    };
+                    [r, g, b, 255]
+                })
+                .collect();
+            RgbaImage::new(w, h, pixels).unwrap()
+        };
+        let field = flow_between(&frame(0.0), &frame(8.0));
+        // Blocks fully inside the square at (40..64, 40..64): columns and rows 5 to 7.
+        for row in 5..8 {
+            for col in 5..8 {
+                let v = field.vectors[row * field.cols + col];
+                assert!(
+                    (v[0] - 8.0).abs() < 0.5 && v[1].abs() < 0.5,
+                    "block ({col}, {row}): {v:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn time_outside_zero_to_one_is_rejected() {
+        let frame = shifted(0.0, 0.0);
+        for t in [-0.5, 1.5, f32::NAN, f32::INFINITY] {
+            assert!(BlockFlow.interpolate(&frame, &frame, t).is_err(), "t = {t}");
+        }
+        assert_eq!(BlockFlow.interpolate(&frame, &frame, 0.0).unwrap(), frame);
     }
 
     #[test]
