@@ -5,6 +5,8 @@ use anyhow::{Result, ensure};
 
 use crate::image::RgbaImage;
 
+pub mod flow;
+
 pub trait Interpolator {
     /// Short, stable name used in bench tables and CSV files.
     fn name(&self) -> &str;
@@ -55,12 +57,16 @@ impl Interpolator for LinearBlend {
     }
 }
 
-/// Every backend the bench knows, in table order.
-pub fn baselines() -> Vec<Box<dyn Interpolator>> {
-    vec![Box::new(RepeatPrevious), Box::new(LinearBlend)]
+/// Every backend the bench knows, in table order: the two baselines, then candidates.
+pub fn backends() -> Vec<Box<dyn Interpolator>> {
+    vec![
+        Box::new(RepeatPrevious),
+        Box::new(LinearBlend),
+        Box::new(flow::BlockFlow),
+    ]
 }
 
-fn same_size(a: &RgbaImage, b: &RgbaImage) -> Result<()> {
+pub(crate) fn same_size(a: &RgbaImage, b: &RgbaImage) -> Result<()> {
     ensure!(
         (a.width, a.height) == (b.width, b.height),
         "frames differ in size: {}x{} vs {}x{}",

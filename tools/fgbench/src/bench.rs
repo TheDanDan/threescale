@@ -59,7 +59,7 @@ fn score_clip(name: &str, clip: &Path, options: &Options) -> Result<Vec<Row>> {
         options.factor,
         frames.len()
     );
-    framegen::baselines()
+    framegen::backends()
         .into_iter()
         .map(|mut backend| score(name, backend.as_mut(), &frames, options))
         .collect()
@@ -229,7 +229,7 @@ mod tests {
             runs: 1,
             csv: None,
         };
-        for mut backend in framegen::baselines() {
+        for mut backend in framegen::backends() {
             let row = score("static", backend.as_mut(), &frames, &options).unwrap();
             assert_eq!(row.frames, 2);
             assert_eq!(row.psnr_mean, PSNR_CAP);
