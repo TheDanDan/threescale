@@ -1,0 +1,62 @@
+//! Compiles every HLSL file under `shaders/` to DXIL with DXC from the Windows SDK.
+//! Set `DXC` to a dxc.exe path to override the search.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SHADERS: &[(&str, &str)] = &[("common/test_pattern.hlsl", "cs_6_0")];
+
+fn main() {
+    let shader_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shaders");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-changed={}", shader_root.display());
+
+    let targets_windows = env::var("CARGO_CFG_WINDOWS").is_ok();
+    let dxc = find_dxc();
+
+    for (source, profile) in SHADERS {
+        let input = shader_root.join(source);
+        let output = out_dir.join(Path::new(source).with_extension("dxil"));
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+
+        match &dxc {
+            Some(dxc) => compile(dxc, &input, &output, profile),
+            None if targets_windows && cfg!(windows) => panic!(
+                "dxc.exe not found. Install the Windows SDK or set DXC to the path of dxc.exe."
+            ),
+            None => {
+                println!(
+                    "cargo:warning=dxc.exe not found, writing an empty {source}; shaders will not run"
+                );
+                fs::write(&output, []).unwrap();
+            }
+        }
+    }
+}
+
+fn compile(dxc: &Path, input: &Path, output: &Path, profile: &str) {
+    let status = Command::new(dxc)
+        .args(["-T", profile, "-E", "main", "-HV", "2021", "-WX", "-Fo"])
+        .arg(output)
+        .arg(input)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", dxc.display()));
+    assert!(status.success(), "dxc failed on {}", input.display());
+}
+
+fn find_dxc() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("DXC") {
+        return Some(PathBuf::from(path));
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut versions: Vec<PathBuf> = fs::read_dir(kits)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.join("x64/dxc.exe").is_file())
+        .collect();
+    versions.sort();
+    versions.pop().map(|path| path.join("x64/dxc.exe"))
+}
