@@ -1,0 +1,225 @@
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use engine::framegen::{self, Interpolator};
+use engine::image::RgbaImage;
+use engine::metrics;
+
+pub struct Options {
+    pub factor: usize,
+    pub runs: usize,
+    pub csv: Option<PathBuf>,
+}
+
+/// One backend's result on one clip.
+pub struct Row {
+    pub clip: String,
+    pub backend: String,
+    pub frames: usize,
+    pub psnr_mean: f64,
+    pub psnr_worst: f64,
+    pub ssim_mean: f64,
+    pub ms_mean: f64,
+    pub ms_p95: f64,
+}
+
+/// PSNR of identical frames is infinite. Cap it so a mean stays meaningful.
+const PSNR_CAP: f64 = 100.0;
+
+pub fn run(corpus: &Path, options: &Options) -> Result<Vec<Row>> {
+    ensure!(options.factor >= 2, "--factor must be at least 2");
+    ensure!(options.runs >= 1, "--runs must be at least 1");
+    let mut rows = Vec::new();
+    for clip in clips(corpus)? {
+        let name = clip.file_name().unwrap().to_string_lossy().into_owned();
+        let frames = load_frames(&clip)?;
+        ensure!(
+            frames.len() > options.factor,
+            "{name}: needs more than {} frames",
+            options.factor
+        );
+        for mut backend in framegen::baselines() {
+            rows.push(score(&name, backend.as_mut(), &frames, options)?);
+        }
+    }
+    Ok(rows)
+}
+
+fn score(
+    clip: &str,
+    backend: &mut dyn Interpolator,
+    frames: &[RgbaImage],
+    options: &Options,
+) -> Result<Row> {
+    let k = options.factor;
+    let mut psnrs = Vec::new();
+    let mut ssims = Vec::new();
+    let mut times = Vec::new();
+    for base in (0..frames.len() - k).step_by(k) {
+        let (previous, next) = (&frames[base], &frames[base + k]);
+        for j in 1..k {
+            let t = j as f32 / k as f32;
+            let mut output = None;
+            for _ in 0..options.runs {
+                let start = Instant::now();
+                let frame = backend.interpolate(previous, next, t)?;
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                output = Some(frame);
+            }
+            let output = output.unwrap();
+            let truth = &frames[base + j];
+            psnrs.push(metrics::psnr(truth, &output)?.min(PSNR_CAP));
+            ssims.push(metrics::ssim(truth, &output)?);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    Ok(Row {
+        clip: clip.to_owned(),
+        backend: backend.name().to_owned(),
+        frames: psnrs.len(),
+        psnr_mean: mean(&psnrs),
+        psnr_worst: psnrs.iter().copied().fold(f64::INFINITY, f64::min),
+        ssim_mean: mean(&ssims),
+        ms_mean: mean(&times),
+        ms_p95: times[((times.len() - 1) as f64 * 0.95).round() as usize],
+    })
+}
+
+fn clips(corpus: &Path) -> Result<Vec<PathBuf>> {
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(corpus)
+        .with_context(|| format!("reading {}", corpus.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    clips.sort();
+    ensure!(
+        !clips.is_empty(),
+        "{} has no clip folders",
+        corpus.display()
+    );
+    Ok(clips)
+}
+
+fn load_frames(clip: &Path) -> Result<Vec<RgbaImage>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(clip)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        })
+        .collect();
+    paths.sort();
+    let frames = paths
+        .iter()
+        .map(|p| RgbaImage::load_png(p))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(first) = frames.first() {
+        ensure!(
+            frames
+                .iter()
+                .all(|f| (f.width, f.height) == (first.width, first.height)),
+            "{}: frames differ in size",
+            clip.display()
+        );
+    }
+    Ok(frames)
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+pub fn markdown(rows: &[Row]) -> String {
+    let mut out = String::from(
+        "| clip | backend | frames | PSNR mean (dB) | PSNR worst (dB) | SSIM mean | ms mean | ms p95 |\n|---|---|---|---|---|---|---|---|\n",
+    );
+    for r in rows {
+        writeln!(
+            out,
+            "| {} | {} | {} | {:.2} | {:.2} | {:.4} | {:.2} | {:.2} |",
+            r.clip,
+            r.backend,
+            r.frames,
+            r.psnr_mean,
+            r.psnr_worst,
+            r.ssim_mean,
+            r.ms_mean,
+            r.ms_p95
+        )
+        .unwrap();
+    }
+    out
+}
+
+pub fn csv(rows: &[Row]) -> String {
+    let mut out =
+        String::from("clip,backend,frames,psnr_mean,psnr_worst,ssim_mean,ms_mean,ms_p95\n");
+    for r in rows {
+        writeln!(
+            out,
+            "{},{},{},{:.4},{:.4},{:.6},{:.4},{:.4}",
+            r.clip,
+            r.backend,
+            r.frames,
+            r.psnr_mean,
+            r.psnr_worst,
+            r.ssim_mean,
+            r.ms_mean,
+            r.ms_p95
+        )
+        .unwrap();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(value: u8) -> RgbaImage {
+        RgbaImage::new(8, 8, vec![value; 256]).unwrap()
+    }
+
+    #[test]
+    fn static_clip_is_perfect_for_every_baseline() {
+        let frames = vec![frame(50); 5];
+        let options = Options {
+            factor: 2,
+            runs: 1,
+            csv: None,
+        };
+        for mut backend in framegen::baselines() {
+            let row = score("static", backend.as_mut(), &frames, &options).unwrap();
+            assert_eq!(row.frames, 2);
+            assert_eq!(row.psnr_mean, PSNR_CAP);
+        }
+    }
+
+    #[test]
+    fn linear_fade_is_perfect_for_blend_and_not_for_repeat() {
+        let frames: Vec<_> = (0..5).map(|i| frame(i * 40)).collect();
+        let options = Options {
+            factor: 2,
+            runs: 1,
+            csv: None,
+        };
+        let blend = score("fade", &mut framegen::LinearBlend, &frames, &options).unwrap();
+        let repeat = score("fade", &mut framegen::RepeatPrevious, &frames, &options).unwrap();
+        assert_eq!(blend.psnr_mean, PSNR_CAP);
+        assert!(repeat.psnr_mean < 30.0);
+    }
+
+    #[test]
+    fn factor_three_rebuilds_two_frames_per_gap() {
+        let frames = vec![frame(0); 7];
+        let options = Options {
+            factor: 3,
+            runs: 1,
+            csv: None,
+        };
+        let row = score("static", &mut framegen::LinearBlend, &frames, &options).unwrap();
+        assert_eq!(row.frames, 4);
+    }
+}

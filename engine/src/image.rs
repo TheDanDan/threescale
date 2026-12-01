@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 /// Tightly packed 8-bit RGBA pixels, row-major, top row first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,17 +27,33 @@ impl RgbaImage {
         })
     }
 
+    /// Loads any 8- or 16-bit PNG (grey, grey+alpha, RGB, RGBA, palette) as RGBA8.
+    /// Video tools such as ffmpeg write RGB without alpha by default.
     pub fn load_png(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let mut reader = png::Decoder::new(std::io::BufReader::new(file)).read_info()?;
-        let mut pixels = vec![0; reader.output_buffer_size().context("PNG too large")?];
-        let info = reader.next_frame(&mut pixels)?;
-        ensure!(
-            info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight,
-            "{} must be 8-bit RGBA",
-            path.display()
-        );
-        pixels.truncate(info.buffer_size());
+        let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = decoder.read_info()?;
+        let mut buffer = vec![0; reader.output_buffer_size().context("PNG too large")?];
+        let info = reader.next_frame(&mut buffer)?;
+        buffer.truncate(info.buffer_size());
+        let pixels = match info.color_type {
+            png::ColorType::Rgba => buffer,
+            png::ColorType::Rgb => buffer
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect(),
+            png::ColorType::GrayscaleAlpha => buffer
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[0], p[0], p[1]])
+                .collect(),
+            png::ColorType::Grayscale => buffer.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+            png::ColorType::Indexed => bail!("{}: palette was not expanded", path.display()),
+        };
         Self::new(info.width, info.height, pixels)
     }
 
@@ -130,6 +146,23 @@ mod tests {
     #[test]
     fn wrong_buffer_length_is_rejected() {
         assert!(RgbaImage::new(2, 2, vec![0; 15]).is_err());
+    }
+
+    #[test]
+    fn rgb_png_without_alpha_loads_as_opaque_rgba() {
+        let path = std::env::temp_dir().join("threescale-rgb.png");
+        let file = File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(BufWriter::new(file), 2, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[10, 20, 30, 40, 50, 60])
+            .unwrap();
+        assert_eq!(
+            RgbaImage::load_png(&path).unwrap().pixels,
+            vec![10, 20, 30, 255, 40, 50, 60, 255]
+        );
     }
 
     #[test]
