@@ -28,7 +28,7 @@ use crate::image::RgbaImage;
 
 pub const MAX_CONSTANTS: usize = 16;
 pub const MAX_INPUTS: usize = 2;
-pub const MAX_BUFFERS: usize = 4;
+pub const MAX_BUFFERS: usize = 6;
 
 /// Which adapter to create the device on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,14 +247,27 @@ impl Gpu {
                 list.Dispatch(x, y, z);
                 list.ResourceBarrier(&[uav_barrier()]);
             }
+            // A buffer starts each submission in COMMON. If a dispatch here wrote it, it is now
+            // UNORDERED_ACCESS and needs an explicit transition to be copied; if not, the copy
+            // promotes it from COMMON implicitly and an explicit transition would be wrong.
+            let to_copy_source = |buffer: &Buffer| {
+                let written = dispatches
+                    .iter()
+                    .any(|d| d.buffers.iter().any(|b| b.resource == buffer.resource));
+                written.then(|| {
+                    transition(
+                        &buffer.resource,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )
+                })
+            };
             match finish {
                 Finish::Nothing => {}
                 Finish::Readback(output, readback) => {
-                    list.ResourceBarrier(&[transition(
-                        &output.resource,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
+                    if let Some(barrier) = to_copy_source(output) {
+                        list.ResourceBarrier(&[barrier]);
+                    }
                     list.CopyBufferRegion(readback, 0, &output.resource, 0, output.size);
                 }
                 Finish::CopyToTexture {
@@ -272,18 +285,13 @@ impl Gpu {
                         u64::from(row_pitch) * u64::from(height) <= source.size,
                         "source buffer too small for {width}x{height}"
                     );
-                    list.ResourceBarrier(&[
-                        transition(
-                            &source.resource,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        ),
-                        transition(
-                            texture,
-                            D3D12_RESOURCE_STATE_PRESENT,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        ),
-                    ]);
+                    let mut barriers = vec![transition(
+                        texture,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )];
+                    barriers.extend(to_copy_source(source));
+                    list.ResourceBarrier(&barriers);
                     let destination = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: borrow_com(texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -338,6 +346,42 @@ impl Gpu {
             &output,
         )?;
         RgbaImage::new(width, height, pixels)
+    }
+
+    /// A new GPU buffer holding `data`.
+    pub fn upload(&mut self, data: &[u8]) -> Result<Buffer> {
+        let buffer = self.buffer(data.len() as u64)?;
+        self.upload_into(&buffer, data)?;
+        Ok(buffer)
+    }
+
+    /// Copies `data` into the start of `buffer` and waits for the copy.
+    pub fn upload_into(&mut self, buffer: &Buffer, data: &[u8]) -> Result<()> {
+        ensure!(
+            data.len() as u64 <= buffer.size,
+            "{} bytes do not fit a {}-byte buffer",
+            data.len(),
+            buffer.size
+        );
+        if data.is_empty() {
+            return Ok(());
+        }
+        let staging = create_input(&self.device, data)?;
+        let allocator: ID3D12CommandAllocator = unsafe {
+            self.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }?;
+        let list: ID3D12GraphicsCommandList = unsafe {
+            self.device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }?;
+        unsafe {
+            // The buffer is in COMMON between submissions and is promoted to COPY_DEST implicitly.
+            list.CopyBufferRegion(&buffer.resource, 0, &staging.resource, 0, data.len() as u64);
+            list.Close()?;
+            self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+        }
+        self.wait_idle()
     }
 
     fn wait_idle(&mut self) -> Result<()> {
@@ -595,6 +639,21 @@ mod tests {
             );
         }
         assert_eq!(ref_count(&buffer.resource), before);
+    }
+
+    #[test]
+    fn uploaded_buffers_read_back_unchanged() {
+        let mut gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let buffer = gpu.upload(&data).unwrap();
+        let back = gpu.run_and_read(&[], &buffer).unwrap();
+        assert_eq!(&back[..data.len()], &data[..]);
+        let again: Vec<u8> = data.iter().rev().copied().collect();
+        gpu.upload_into(&buffer, &again).unwrap();
+        assert_eq!(
+            &gpu.run_and_read(&[], &buffer).unwrap()[..data.len()],
+            &again[..]
+        );
     }
 
     #[test]

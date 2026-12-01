@@ -1,5 +1,8 @@
 //! Candidate A on the GPU: the same algorithm as `flow.rs`, one compute kernel per
 //! step. `flow.rs` is the reference; tests hold this port to it.
+//!
+//! [`Flow`] runs on a caller's [`Gpu`] with frames already in GPU buffers, for the live
+//! pipeline. [`GpuFlow`] wraps it as an [`Interpolator`] on images, for fgbench and tests.
 
 use anyhow::{Result, ensure};
 
@@ -9,18 +12,29 @@ use crate::gpu::{AdapterChoice, Buffer, Dispatch, Gpu, Input, Kernel};
 use crate::image::RgbaImage;
 use crate::shaders;
 
-pub struct GpuFlow {
-    adapter: AdapterChoice,
-    state: Option<State>,
-}
-
-struct State {
-    gpu: Gpu,
+/// Optical-flow frame interpolation on a shared GPU.
+pub struct Flow {
     luma: Kernel,
     downsample: Kernel,
     matcher: Kernel,
     median: Kernel,
     warp: Kernel,
+    /// Intermediate planes and fields for the last frame size, reused while it holds.
+    scratch: Option<((u32, u32), Scratch)>,
+}
+
+struct Scratch {
+    a: Vec<Buffer>,
+    b: Vec<Buffer>,
+    forward: Vec<Buffer>,
+    backward: Vec<Buffer>,
+    forward_final: Buffer,
+    backward_final: Buffer,
+}
+
+pub struct GpuFlow {
+    adapter: AdapterChoice,
+    state: Option<(Gpu, Flow)>,
 }
 
 #[derive(Clone, Copy)]
@@ -38,21 +52,6 @@ impl GpuFlow {
             state: None,
         }
     }
-
-    fn state(&mut self) -> Result<&mut State> {
-        if self.state.is_none() {
-            let gpu = Gpu::new(self.adapter)?;
-            self.state = Some(State {
-                luma: gpu.kernel(shaders::LUMA)?,
-                downsample: gpu.kernel(shaders::DOWNSAMPLE)?,
-                matcher: gpu.kernel(shaders::FLOW_MATCH)?,
-                median: gpu.kernel(shaders::FLOW_MEDIAN)?,
-                warp: gpu.kernel(shaders::FLOW_WARP)?,
-                gpu,
-            });
-        }
-        Ok(self.state.as_mut().unwrap())
-    }
 }
 
 impl Interpolator for GpuFlow {
@@ -67,7 +66,20 @@ impl Interpolator for GpuFlow {
             // Nothing to dispatch; GPU buffers have a minimum size, so answer like the CPU does.
             return RgbaImage::new(previous.width, previous.height, Vec::new());
         }
-        self.state()?.interpolate(previous, next, t)
+        if self.state.is_none() {
+            let gpu = Gpu::new(self.adapter)?;
+            let flow = Flow::new(&gpu)?;
+            self.state = Some((gpu, flow));
+        }
+        let (gpu, flow) = self.state.as_mut().unwrap();
+        let previous_buffer = gpu.upload(&previous.pixels)?;
+        let next_buffer = gpu.upload(&next.pixels)?;
+        let output = gpu.buffer(previous.pixels.len() as u64)?;
+        let size = (previous.width, previous.height);
+        flow.interpolate(gpu, &previous_buffer, &next_buffer, size, t, &output)?;
+        let mut pixels = gpu.run_and_read(&[], &output)?;
+        pixels.truncate(previous.pixels.len());
+        RgbaImage::new(previous.width, previous.height, pixels)
     }
 }
 
@@ -104,23 +116,61 @@ fn groups(width: u32, height: u32) -> [u32; 3] {
     [width.div_ceil(8), height.div_ceil(8), 1]
 }
 
-impl State {
-    fn interpolate(&mut self, previous: &RgbaImage, next: &RgbaImage, t: f32) -> Result<RgbaImage> {
-        let gpu = &self.gpu;
-        let levels = levels(previous.width, previous.height);
-        let previous_input = gpu.input(&previous.pixels)?;
-        let next_input = gpu.input(&next.pixels)?;
-        let plane = |l: &Level| gpu.buffer(u64::from(l.width * l.height) * 4);
-        let field = |l: &Level| gpu.buffer(u64::from(l.cols * l.rows) * 8);
-        let a: Vec<Buffer> = levels.iter().map(plane).collect::<Result<_>>()?;
-        let b: Vec<Buffer> = levels.iter().map(plane).collect::<Result<_>>()?;
-        let forward: Vec<Buffer> = levels.iter().map(field).collect::<Result<_>>()?;
-        let backward: Vec<Buffer> = levels.iter().map(field).collect::<Result<_>>()?;
-        let finest = levels[0];
-        let forward_final = field(&finest)?;
-        let backward_final = field(&finest)?;
-        let output = gpu.buffer(u64::from(finest.width * finest.height) * 4)?;
+impl Flow {
+    pub fn new(gpu: &Gpu) -> Result<Self> {
+        Ok(Self {
+            luma: gpu.kernel(shaders::LUMA)?,
+            downsample: gpu.kernel(shaders::DOWNSAMPLE)?,
+            matcher: gpu.kernel(shaders::FLOW_MATCH)?,
+            median: gpu.kernel(shaders::FLOW_MEDIAN)?,
+            warp: gpu.kernel(shaders::FLOW_WARP)?,
+            scratch: None,
+        })
+    }
 
+    /// Writes the frame at time `t` in [0, 1] between `previous` and `next` (packed RGBA8,
+    /// `size` pixels each) into `output`, and waits for the GPU.
+    pub fn interpolate(
+        &mut self,
+        gpu: &mut Gpu,
+        previous: &Buffer,
+        next: &Buffer,
+        size: (u32, u32),
+        t: f32,
+        output: &Buffer,
+    ) -> Result<()> {
+        ensure!((0.0..=1.0).contains(&t), "t must be in [0, 1], got {t}");
+        ensure!(size.0 > 0 && size.1 > 0, "empty frame");
+        let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+        for (name, buffer) in [("previous", previous), ("next", next), ("output", output)] {
+            ensure!(
+                buffer.size >= bytes,
+                "{name} buffer holds {} bytes, needs {bytes}",
+                buffer.size
+            );
+        }
+        let levels = levels(size.0, size.1);
+        if self
+            .scratch
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != size)
+        {
+            let plane = |l: &Level| gpu.buffer(u64::from(l.width * l.height) * 4);
+            let field = |l: &Level| gpu.buffer(u64::from(l.cols * l.rows) * 8);
+            let scratch = Scratch {
+                a: levels.iter().map(plane).collect::<Result<_>>()?,
+                b: levels.iter().map(plane).collect::<Result<_>>()?,
+                forward: levels.iter().map(field).collect::<Result<_>>()?,
+                backward: levels.iter().map(field).collect::<Result<_>>()?,
+                forward_final: field(&levels[0])?,
+                backward_final: field(&levels[0])?,
+            };
+            self.scratch = Some((size, scratch));
+        }
+        let scratch = &self.scratch.as_ref().unwrap().1;
+        let finest = levels[0];
+
+        let size = [finest.width, finest.height];
         let mut steps: Vec<Step> = Vec::new();
         let mut push = |kernel, constants, inputs, buffers, groups| {
             steps.push(Step {
@@ -132,19 +182,18 @@ impl State {
             });
         };
 
-        let size = [finest.width, finest.height];
         push(
             &self.luma,
             size.to_vec(),
-            vec![&previous_input],
-            vec![&a[0]],
+            vec![],
+            vec![&scratch.a[0], previous],
             groups(finest.width, finest.height),
         );
         push(
             &self.luma,
             size.to_vec(),
-            vec![&next_input],
-            vec![&b[0]],
+            vec![],
+            vec![&scratch.b[0], next],
             groups(finest.width, finest.height),
         );
         for i in 1..levels.len() {
@@ -154,14 +203,14 @@ impl State {
                 &self.downsample,
                 c.clone(),
                 vec![],
-                vec![&a[i - 1], &a[i]],
+                vec![&scratch.a[i - 1], &scratch.a[i]],
                 groups(dst.width, dst.height),
             );
             push(
                 &self.downsample,
                 c,
                 vec![],
-                vec![&b[i - 1], &b[i]],
+                vec![&scratch.b[i - 1], &scratch.b[i]],
                 groups(dst.width, dst.height),
             );
         }
@@ -180,20 +229,20 @@ impl State {
                 u32::from(i == 0),
             ];
             // With no coarser level the prior is unused; bind this level's own output as a placeholder.
-            let prior_f = forward.get(i + 1).unwrap_or(&forward[i]);
-            let prior_b = backward.get(i + 1).unwrap_or(&backward[i]);
+            let prior_f = scratch.forward.get(i + 1).unwrap_or(&scratch.forward[i]);
+            let prior_b = scratch.backward.get(i + 1).unwrap_or(&scratch.backward[i]);
             push(
                 &self.matcher,
                 c.clone(),
                 vec![],
-                vec![&a[i], &b[i], prior_f, &forward[i]],
+                vec![&scratch.a[i], &scratch.b[i], prior_f, &scratch.forward[i]],
                 groups(l.cols, l.rows),
             );
             push(
                 &self.matcher,
                 c,
                 vec![],
-                vec![&b[i], &a[i], prior_b, &backward[i]],
+                vec![&scratch.b[i], &scratch.a[i], prior_b, &scratch.backward[i]],
                 groups(l.cols, l.rows),
             );
         }
@@ -202,14 +251,24 @@ impl State {
             &self.median,
             c.clone(),
             vec![],
-            vec![&forward[0], &a[0], &b[0], &forward_final],
+            vec![
+                &scratch.forward[0],
+                &scratch.a[0],
+                &scratch.b[0],
+                &scratch.forward_final,
+            ],
             groups(finest.cols, finest.rows),
         );
         push(
             &self.median,
             c,
             vec![],
-            vec![&backward[0], &b[0], &a[0], &backward_final],
+            vec![
+                &scratch.backward[0],
+                &scratch.b[0],
+                &scratch.a[0],
+                &scratch.backward_final,
+            ],
             groups(finest.cols, finest.rows),
         );
         push(
@@ -221,8 +280,14 @@ impl State {
                 finest.rows,
                 t.to_bits(),
             ],
-            vec![&previous_input, &next_input],
-            vec![&forward_final, &backward_final, &output],
+            vec![],
+            vec![
+                &scratch.forward_final,
+                &scratch.backward_final,
+                output,
+                previous,
+                next,
+            ],
             groups(finest.width, finest.height),
         );
 
@@ -236,8 +301,7 @@ impl State {
                 groups: step.groups,
             })
             .collect();
-        let pixels = self.gpu.run_and_read(&dispatches, &output)?;
-        RgbaImage::new(previous.width, previous.height, pixels)
+        gpu.run(&dispatches)
     }
 }
 
@@ -285,6 +349,59 @@ mod tests {
         assert_eq!(
             shapes,
             [(960, 540), (480, 270), (240, 135), (120, 67), (60, 33)]
+        );
+    }
+
+    #[test]
+    fn live_path_scales_the_generated_frame_without_leaving_the_gpu() {
+        use crate::layout::row_pitch;
+        use crate::scale::{Scaler, Scaling, Target};
+
+        // The pipeline `threescale scale --framegen 2` runs: upload two frames, interpolate
+        // on the GPU, scale the result at 1:1 into a pitched target, read it back once.
+        let mut gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+        let mut flow = Flow::new(&gpu).unwrap();
+        let mut scaling = Scaling::new(&gpu).unwrap();
+        // 100x60 is not a multiple of 8, and the pitch is wider than a row.
+        let (w, h) = (100u32, 60u32);
+        let (a, b) = (shifted(w, h, 0.0, 0.0), shifted(w, h, 4.0, -2.0));
+        let reference = BlockFlow.interpolate(&a, &b, 0.5).unwrap();
+        let (previous, next) = (
+            gpu.upload(&a.pixels).unwrap(),
+            gpu.upload(&b.pixels).unwrap(),
+        );
+        let middle = gpu.buffer(a.pixels.len() as u64).unwrap();
+        // Run twice so the cached scratch buffers are reused.
+        for _ in 0..2 {
+            flow.interpolate(&mut gpu, &previous, &next, (w, h), 0.5, &middle)
+                .unwrap();
+        }
+        let pitch = row_pitch(w);
+        let target = gpu.buffer(u64::from(pitch * h)).unwrap();
+        let bytes = scaling
+            .with_dispatches(
+                &mut gpu,
+                &middle,
+                (w, h),
+                Scaler::Fsr { sharpness: 0.2 },
+                Target {
+                    buffer: &target,
+                    size: (w, h),
+                    pitch_pixels: pitch / 4,
+                },
+                |gpu, dispatches| gpu.run_and_read(dispatches, &target),
+            )
+            .unwrap();
+        let pixels = bytes
+            .chunks(pitch as usize)
+            .take(h as usize)
+            .flat_map(|row| row[..w as usize * 4].to_vec())
+            .collect();
+        let shown = RgbaImage::new(w, h, pixels).unwrap();
+        let agreement = psnr(&reference, &shown).unwrap();
+        assert!(
+            agreement > 45.0,
+            "live path vs CPU reference {agreement:.2} dB"
         );
     }
 

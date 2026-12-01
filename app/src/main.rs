@@ -2,7 +2,8 @@
 //! - `threescale [--warp]` checks the GPU.
 //! - `threescale capture --window <title>` records a window to PNGs (debug tool).
 //! - `threescale scale --window <title>` shows the window full screen through the
-//!   click-through overlay and reports capture-to-present latency.
+//!   click-through overlay, optionally with x2 frame generation (`--framegen 2`), and
+//!   reports latency and output frame times.
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -113,14 +114,17 @@ fn pick_window(title: &str) -> anyhow::Result<(windows::Win32::Foundation::HWND,
 fn scale(args: &[String]) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
     use engine::capture::WindowCapture;
+    use engine::framegen::gpu_flow::Flow;
     use engine::gpu::{AdapterChoice, Gpu};
-    use engine::overlay::{Overlay, pump_messages};
+    use engine::overlay::{Overlay, now_100ns, pump_messages, refresh_period};
+    use engine::pacing::{Pacer, TICKS_PER_SECOND, frame_times};
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
     let mut title = None;
     let mut seconds = None;
     let mut adapter = AdapterChoice::Hardware;
+    let mut framegen = 1u32;
     let mut scaler = engine::scale::Scaler::Fsr {
         sharpness: engine::scale::Scaler::DEFAULT_FSR_SHARPNESS,
     };
@@ -138,22 +142,41 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             }
             "--warp" => adapter = AdapterChoice::Warp,
             "--scaler" => scaler = value()?.parse()?,
+            "--framegen" => {
+                framegen = value()?.parse().context("--framegen must be 1 or 2")?;
+                if !(1..=2).contains(&framegen) {
+                    bail!(
+                        "--framegen must be 1 (off) or 2; higher multipliers are not implemented yet"
+                    );
+                }
+            }
             other => bail!("unknown argument {other}"),
         }
     }
-    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--warp]")?;
+    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--framegen 1|2] [--warp]")?;
     let (window, name) = pick_window(&title)?;
     let mut gpu = Gpu::new(adapter)?;
     let mut overlay = Overlay::over_monitor_of(&gpu, window)?;
     let mut capture = WindowCapture::new(window)?;
+    let mut flow = Flow::new(&gpu)?;
+    let refresh = refresh_period().unwrap_or(TICKS_PER_SECOND / 60);
     let (w, h) = overlay.size();
     println!(
-        "scaling {name:?} to {w}x{h} with {scaler:?} on {}; close the window or press Ctrl+C to stop",
+        "scaling {name:?} to {w}x{h} at {:.1} Hz with {scaler:?}, frame generation x{framegen}, on {}; close the window or press Ctrl+C to stop",
+        TICKS_PER_SECOND as f64 / refresh as f64,
         gpu.adapter_name
     );
 
+    // Two frame buffers that swap roles: the previous source frame and the newest one.
+    let mut frames: Option<((u32, u32), [engine::gpu::Buffer; 2])> = None;
+    let mut generated = None;
+    let mut newest = 0usize;
+    let mut have_previous = false;
+    let mut pacer = Pacer::default();
     let started = Instant::now();
     let mut latencies_ms = Vec::new();
+    let mut presents = Vec::new();
+    let mut generated_count = 0usize;
     while seconds.is_none_or(|limit| started.elapsed().as_secs_f64() < limit) {
         pump_messages();
         if !unsafe { IsWindow(Some(window)) }.as_bool() {
@@ -164,12 +187,78 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             continue;
         };
         let size = (frame.image.width, frame.image.height);
-        let input = gpu.input(&frame.image.pixels)?;
-        let presented = overlay.present(&mut gpu, &input, size, scaler)?;
+        if size.0 == 0 || size.1 == 0 {
+            continue;
+        }
+        if frames.as_ref().is_none_or(|(s, _)| *s != size) {
+            // New size: fresh buffers, and no interpolation across the change.
+            let bytes = frame.image.pixels.len() as u64;
+            frames = Some((size, [gpu.buffer(bytes)?, gpu.buffer(bytes)?]));
+            generated = Some(gpu.buffer(bytes)?);
+            have_previous = false;
+            pacer.reset();
+        }
+        let buffers = &frames.as_ref().unwrap().1;
+        newest ^= 1;
+        gpu.upload_into(&buffers[newest], &frame.image.pixels)?;
+        pacer.on_capture(frame.system_time);
+
+        let mut real_at = None;
+        if framegen == 2 && have_previous && pacer.should_generate(refresh) {
+            let middle = generated.as_ref().unwrap();
+            flow.interpolate(
+                &mut gpu,
+                &buffers[newest ^ 1],
+                &buffers[newest],
+                size,
+                0.5,
+                middle,
+            )?;
+            let at = overlay.present(&mut gpu, middle, size, scaler)?;
+            presents.push(at);
+            generated_count += 1;
+            real_at = Some(pacer.real_frame_at(at));
+        }
+        if let Some(target) = real_at {
+            wait_until(target, now_100ns);
+        }
+        let presented = overlay.present(&mut gpu, &buffers[newest], size, scaler)?;
+        presents.push(presented);
+        have_previous = true;
         latencies_ms.push((presented - frame.system_time) as f64 / 10_000.0);
     }
     report_latency(&latencies_ms, started.elapsed().as_secs_f64());
+    if let Some(stats) = frame_times(&presents) {
+        println!(
+            "output {:.1} fps ({} generated of {} presents); frame time p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
+            stats.fps,
+            generated_count,
+            presents.len(),
+            stats.p50_ms,
+            stats.p95_ms,
+            stats.p99_ms
+        );
+    }
     Ok(())
+}
+
+/// Sleeps until the capture clock reaches `target`: coarse sleep, then a short spin.
+#[cfg(windows)]
+fn wait_until(target: i64, now: impl Fn() -> i64) {
+    loop {
+        let left = target - now();
+        if left <= 0 {
+            return;
+        }
+        if left > 20_000 {
+            // More than 2 ms left: sleep most of it.
+            std::thread::sleep(std::time::Duration::from_micros(
+                ((left - 10_000) / 10) as u64,
+            ));
+        } else {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 /// Latency here is from the compositor handing us a frame to our Present call.

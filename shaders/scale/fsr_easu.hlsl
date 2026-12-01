@@ -1,4 +1,4 @@
-// FSR 1 EASU: edge-adaptive upscale of a packed RGBA8 frame (t0) into a tightly packed
+// FSR 1 EASU: edge-adaptive upscale of a packed RGBA8 frame (u1) into a tightly packed
 // rect-sized intermediate (u0). RCAS then sharpens it into the output.
 cbuffer Params : register(b0)
 {
@@ -8,8 +8,8 @@ cbuffer Params : register(b0)
     uint out_height;
 };
 
-ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer intermediate : register(u0);
+RWByteAddressBuffer source : register(u1);
 
 #define A_GPU 1
 #define A_HLSL 1

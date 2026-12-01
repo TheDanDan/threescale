@@ -79,7 +79,7 @@ mod gpu {
     use anyhow::Result;
 
     use super::Scaler;
-    use crate::gpu::{Buffer, Dispatch, Gpu, Input, Kernel};
+    use crate::gpu::{Buffer, Dispatch, Gpu, Kernel};
     use crate::layout::Rect;
     use crate::shaders;
 
@@ -113,7 +113,7 @@ mod gpu {
         pub fn with_dispatches<R>(
             &mut self,
             gpu: &mut Gpu,
-            frame: &Input,
+            frame: &Buffer,
             size: (u32, u32),
             scaler: Scaler,
             target: Target,
@@ -144,8 +144,8 @@ mod gpu {
                         &[Dispatch {
                             kernel: &self.blit,
                             constants: &constants,
-                            inputs: &[frame],
-                            buffers: &[target.buffer],
+                            inputs: &[],
+                            buffers: &[target.buffer, frame],
                             groups,
                         }],
                     )
@@ -170,8 +170,8 @@ mod gpu {
                             Dispatch {
                                 kernel: &self.easu,
                                 constants: &easu,
-                                inputs: &[frame],
-                                buffers: &[intermediate],
+                                inputs: &[],
+                                buffers: &[intermediate, frame],
                                 groups: [rect.width.div_ceil(8), rect.height.div_ceil(8), 1],
                             },
                             Dispatch {
@@ -217,7 +217,7 @@ mod gpu {
         ) -> RgbaImage {
             let pitch = row_pitch(out.0);
             let buffer = gpu.buffer(u64::from(pitch) * u64::from(out.1)).unwrap();
-            let frame = gpu.input(&image.pixels).unwrap();
+            let frame = gpu.upload(&image.pixels).unwrap();
             let target = Target {
                 buffer: &buffer,
                 size: out,

@@ -7,6 +7,7 @@ use std::sync::Once;
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -22,7 +23,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, w};
 
-use crate::gpu::{Buffer, Finish, Gpu, Input};
+use crate::gpu::{Buffer, Finish, Gpu};
 use crate::layout::{Rect, row_pitch};
 use crate::scale::{Scaler, Scaling, Target};
 
@@ -119,7 +120,7 @@ impl Overlay {
     pub fn present(
         &mut self,
         gpu: &mut Gpu,
-        frame: &Input,
+        frame: &Buffer,
         size: (u32, u32),
         scaler: Scaler,
     ) -> Result<i64> {
@@ -168,6 +169,20 @@ pub fn now_100ns() -> i64 {
         let _ = QueryPerformanceFrequency(&mut frequency);
     }
     (i128::from(counter) * 10_000_000 / i128::from(frequency.max(1))) as i64
+}
+
+/// The display refresh period in capture-clock ticks, from the compositor. `None` if
+/// the compositor will not say; callers should then assume 60 Hz.
+pub fn refresh_period() -> Option<i64> {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info) }.ok()?;
+    let mut frequency = 0i64;
+    unsafe { QueryPerformanceFrequency(&mut frequency) }.ok()?;
+    let period = i128::from(info.qpcRefreshPeriod) * 10_000_000 / i128::from(frequency.max(1));
+    (period > 0).then_some(period as i64)
 }
 
 /// Handles pending window messages for every window on this thread.
@@ -262,7 +277,7 @@ mod tests {
         // letterboxed to 256x128 with black bars above and below.
         let pixels = [0xff00_00ffu32, 0xffff_0000];
         let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
-        let frame = gpu.input(&bytes).unwrap();
+        let frame = gpu.upload(&bytes).unwrap();
         assert_eq!(
             overlay.placement((2, 1), Scaler::Nearest),
             Rect {
