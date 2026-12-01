@@ -32,19 +32,37 @@ pub fn run(corpus: &Path, options: &Options) -> Result<Vec<Row>> {
     ensure!(options.factor >= 2, "--factor must be at least 2");
     ensure!(options.runs >= 1, "--runs must be at least 1");
     let mut rows = Vec::new();
+    let mut skipped = 0;
     for clip in clips(corpus)? {
         let name = clip.file_name().unwrap().to_string_lossy().into_owned();
-        let frames = load_frames(&clip)?;
-        ensure!(
-            frames.len() > options.factor,
-            "{name}: needs more than {} frames",
-            options.factor
-        );
-        for mut backend in framegen::baselines() {
-            rows.push(score(&name, backend.as_mut(), &frames, options)?);
+        // One bad clip must not throw away the results of all the others.
+        match score_clip(&name, &clip, options) {
+            Ok(clip_rows) => rows.extend(clip_rows),
+            Err(error) => {
+                eprintln!("skipping clip {name}: {error:#}");
+                skipped += 1;
+            }
         }
     }
+    ensure!(
+        !rows.is_empty(),
+        "no clip could be scored ({skipped} skipped)"
+    );
     Ok(rows)
+}
+
+fn score_clip(name: &str, clip: &Path, options: &Options) -> Result<Vec<Row>> {
+    let frames = load_frames(clip)?;
+    ensure!(
+        frames.len() > options.factor,
+        "needs more than {} frames, found {}",
+        options.factor,
+        frames.len()
+    );
+    framegen::baselines()
+        .into_iter()
+        .map(|mut backend| score(name, backend.as_mut(), &frames, options))
+        .collect()
 }
 
 fn score(
@@ -91,9 +109,9 @@ fn clips(corpus: &Path) -> Result<Vec<PathBuf>> {
     let mut clips: Vec<PathBuf> = std::fs::read_dir(corpus)
         .with_context(|| format!("reading {}", corpus.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() && !p.file_name().unwrap().to_string_lossy().starts_with('.'))
         .collect();
-    clips.sort();
+    clips.sort_by_cached_key(|p| natural_key(&p.file_name().unwrap().to_string_lossy()));
     ensure!(
         !clips.is_empty(),
         "{} has no clip folders",
@@ -110,7 +128,8 @@ fn load_frames(clip: &Path) -> Result<Vec<RgbaImage>> {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
         })
         .collect();
-    paths.sort();
+    // ffmpeg's frame_%d writes frame_1, frame_10, frame_2..., so sort numbers by value.
+    paths.sort_by_cached_key(|p| natural_key(&p.file_name().unwrap().to_string_lossy()));
     let frames = paths
         .iter()
         .map(|p| RgbaImage::load_png(p))
@@ -125,6 +144,26 @@ fn load_frames(clip: &Path) -> Result<Vec<RgbaImage>> {
         );
     }
     Ok(frames)
+}
+
+/// Sort key that orders runs of digits by their numeric value: f2 < f10.
+fn natural_key(name: &str) -> Vec<(u8, u128, String)> {
+    let mut key = Vec::new();
+    let mut chars = name.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        let digits = c.is_ascii_digit();
+        let mut run = String::new();
+        while let Some(&c) = chars.peek().filter(|c| c.is_ascii_digit() == digits) {
+            run.push(c);
+            chars.next();
+        }
+        key.push(if digits {
+            (1, run.parse().unwrap_or(u128::MAX), run)
+        } else {
+            (0, 0, run)
+        });
+    }
+    key
 }
 
 fn mean(values: &[f64]) -> f64 {
@@ -209,6 +248,34 @@ mod tests {
         let repeat = score("fade", &mut framegen::RepeatPrevious, &frames, &options).unwrap();
         assert_eq!(blend.psnr_mean, PSNR_CAP);
         assert!(repeat.psnr_mean < 30.0);
+    }
+
+    #[test]
+    fn frame_numbers_sort_by_value_not_by_text() {
+        let mut names = vec!["f10.png", "f2.png", "f1.png", "f11.png", "f3.png"];
+        names.sort_by_key(|n| natural_key(n));
+        assert_eq!(names, ["f1.png", "f2.png", "f3.png", "f10.png", "f11.png"]);
+    }
+
+    #[test]
+    fn a_bad_clip_is_skipped_and_the_rest_still_score() {
+        let corpus = std::env::temp_dir().join(format!("fgbench-skip-{}", std::process::id()));
+        let good = corpus.join("good");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::create_dir_all(corpus.join("empty")).unwrap();
+        for i in 0..3 {
+            frame(i * 40)
+                .save_png(&good.join(format!("f{i}.png")))
+                .unwrap();
+        }
+        let options = Options {
+            factor: 2,
+            runs: 1,
+            csv: None,
+        };
+        let rows = run(&corpus, &options).unwrap();
+        assert!(!rows.is_empty() && rows.iter().all(|r| r.clip == "good"));
+        std::fs::remove_dir_all(&corpus).unwrap();
     }
 
     #[test]

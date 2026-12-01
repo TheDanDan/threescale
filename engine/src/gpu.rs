@@ -74,7 +74,7 @@ impl Gpu {
         let pipeline: ID3D12PipelineState = unsafe {
             self.device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: ManuallyDrop::new(Some(root_signature.clone())),
+                    pRootSignature: borrow_com(&root_signature),
                     CS: D3D12_SHADER_BYTECODE {
                         pShaderBytecode: dxil.as_ptr().cast(),
                         BytecodeLength: dxil.len(),
@@ -284,6 +284,15 @@ fn adapter_name(adapter: &IDXGIAdapter1) -> Result<String> {
     Ok(String::from_utf16_lossy(&desc.Description[..len]))
 }
 
+/// Puts a COM pointer into a D3D12 descriptor struct without adding a reference.
+/// Those fields are `ManuallyDrop`, so a `clone()` there is never released and
+/// leaks the object. The struct must not outlive `object`.
+fn borrow_com<T: Interface>(object: &T) -> ManuallyDrop<Option<T>> {
+    // SAFETY: `Option<T>` for a COM interface has the same layout as the raw
+    // pointer, and ManuallyDrop guarantees no Release is ever called on the copy.
+    unsafe { std::mem::transmute_copy(object) }
+}
+
 fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
@@ -294,11 +303,48 @@ fn transition(
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                pResource: ManuallyDrop::new(Some(resource.clone())),
+                pResource: borrow_com(resource),
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Current COM reference count, read by an AddRef/Release pair.
+    fn ref_count<T: Interface>(object: &T) -> u32 {
+        unsafe {
+            let raw = object.as_raw();
+            let vtable = object.vtable() as *const _ as *const windows::core::IUnknown_Vtbl;
+            ((*vtable).AddRef)(raw);
+            ((*vtable).Release)(raw)
+        }
+    }
+
+    #[test]
+    fn barriers_do_not_add_references_to_the_resource() {
+        let gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+        let buffer = gpu
+            .buffer(
+                256,
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )
+            .unwrap();
+        let before = ref_count(&buffer);
+        for _ in 0..3 {
+            let _barrier = transition(
+                &buffer,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+        }
+        assert_eq!(ref_count(&buffer), before);
     }
 }

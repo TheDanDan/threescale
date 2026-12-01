@@ -12,9 +12,14 @@ fn main() {
     let shader_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=THREESCALE_ALLOW_EMPTY_SHADERS");
     println!("cargo:rerun-if-changed={}", shader_root.display());
 
+    // Building for Windows without dxc would ship empty shaders that only fail at
+    // runtime, so it is an error whatever the host is. Type-checking the Windows
+    // code from another OS can opt out with THREESCALE_ALLOW_EMPTY_SHADERS=1.
     let targets_windows = env::var("CARGO_CFG_WINDOWS").is_ok();
+    let allow_empty = env::var_os("THREESCALE_ALLOW_EMPTY_SHADERS").is_some();
     let dxc = find_dxc();
 
     for (source, profile) in SHADERS {
@@ -24,8 +29,9 @@ fn main() {
 
         match &dxc {
             Some(dxc) => compile(dxc, &input, &output, profile),
-            None if targets_windows && cfg!(windows) => panic!(
-                "dxc.exe not found. Install the Windows SDK or set DXC to the path of dxc.exe."
+            None if targets_windows && !allow_empty => panic!(
+                "dxc.exe not found. Install the Windows SDK or set DXC to the path of dxc.exe \
+                 (or THREESCALE_ALLOW_EMPTY_SHADERS=1 to type-check without shaders)."
             ),
             None => {
                 println!(
