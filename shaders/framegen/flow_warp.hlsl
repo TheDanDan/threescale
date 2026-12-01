@@ -10,21 +10,21 @@ cbuffer Params : register(b0)
     float t;
 };
 
-ByteAddressBuffer previous_frame : register(t0);
-ByteAddressBuffer next_frame : register(t1);
 RWStructuredBuffer<float2> forward : register(u0);
 RWStructuredBuffer<float2> backward : register(u1);
 RWByteAddressBuffer output : register(u2);
+RWByteAddressBuffer previous_frame : register(u3);
+RWByteAddressBuffer next_frame : register(u4);
 
 static const float CONSISTENCY_SCALE = 1.0;
 
-float4 texel(ByteAddressBuffer frame, int x, int y)
+float4 texel(RWByteAddressBuffer frame, int x, int y)
 {
     uint p = frame.Load((y * width + x) * 4);
     return float4(p & 255, (p >> 8) & 255, (p >> 16) & 255, p >> 24);
 }
 
-float4 sample_rgba(ByteAddressBuffer frame, float x, float y)
+float4 sample_rgba(RWByteAddressBuffer frame, float x, float y)
 {
     float fx = clamp(x - 0.5, 0.0, width - 1.0);
     float fy = clamp(y - 0.5, 0.0, height - 1.0);

@@ -14,8 +14,8 @@ cbuffer Params : register(b0)
     uint mode;
 };
 
-ByteAddressBuffer source : register(t0);
 RWByteAddressBuffer destination : register(u0);
+RWByteAddressBuffer source : register(u1);
 
 float4 texel(int x, int y)
 {

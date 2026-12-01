@@ -5,8 +5,8 @@ cbuffer Params : register(b0)
     uint height;
 };
 
-ByteAddressBuffer frame : register(t0);
 RWStructuredBuffer<float> luma : register(u0);
+RWByteAddressBuffer frame : register(u1);
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
