@@ -203,8 +203,10 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
         gpu.upload_into(&buffers[newest], &frame.image.pixels)?;
         pacer.on_capture(frame.system_time);
 
-        let mut real_at = None;
-        if framegen == 2 && have_previous && pacer.should_generate(refresh) {
+        let presented = if framegen == 2 && have_previous && pacer.should_generate(refresh) {
+            // Generate and show the midpoint now, render the real frame ahead, then show it
+            // half an interval later: the wait is the only thing between the two flips.
+            let work_started = now_100ns();
             let middle = generated.as_ref().unwrap();
             flow.interpolate(
                 &mut gpu,
@@ -214,15 +216,17 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
                 0.5,
                 middle,
             )?;
-            let at = overlay.present(&mut gpu, middle, size, scaler)?;
+            overlay.render(&mut gpu, middle, size, scaler)?;
+            let at = overlay.flip()?;
+            overlay.render(&mut gpu, &buffers[newest], size, scaler)?;
+            pacer.on_work(now_100ns() - work_started);
             presents.push(at);
             generated_count += 1;
-            real_at = Some(pacer.real_frame_at(at));
-        }
-        if let Some(target) = real_at {
-            wait_until(target, now_100ns);
-        }
-        let presented = overlay.present(&mut gpu, &buffers[newest], size, scaler)?;
+            wait_until(pacer.real_frame_at(at), now_100ns);
+            overlay.flip()?
+        } else {
+            overlay.present(&mut gpu, &buffers[newest], size, scaler)?
+        };
         presents.push(presented);
         have_previous = true;
         latencies_ms.push((presented - frame.system_time) as f64 / 10_000.0);

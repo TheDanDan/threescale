@@ -47,3 +47,16 @@ optical-flow interpolator, evenly paced.
   Windows PC with a game.
 - x3/x4, and generating while the source runs faster than half the refresh rate (that needs tearing or a VRR present).
 - Moving capture to a shared GPU texture.
+
+## Interrogate review
+
+3 adversaries (2 Sonnet, 1 Opus). B found nothing in the shader bindings, the `Flow` refactor or `refresh_period`. C found nothing in D3D12 state handling.
+
+| Finding | Found by | Proof | Fix |
+| --- | --- | --- | --- |
+| 30 fps on 60 Hz sat exactly on the `interval/2 >= refresh` boundary, so generation ran on 0–50% of frames depending on DWM rounding and jitter | A, C | probes: 0 of 580 (refresh 166667, no jitter), 275–297 with jitter | 10% tolerance; C's probe now gives 580 of 580 in every row |
+| A lasting rate drop to below 40% of the old rate was treated as a hitch forever, so generation never resumed | A, C | 100→30 fps on 144 Hz: 0 of 1000 generated | 3 consecutive anomalies that agree are adopted as the new rate (either direction); now 997 of 1000 |
+| The first gap set the rate unchecked: a 1 ms burst disabled generation, and an idle second caused waits of 450 ms | A, C | probes: 0 of 300 generated; waits 451 → 37 ms | warm-up: the rate is the median of the first 5 gaps, with no generation until then; waits are now 16.7 ms from the first generated frame |
+| The loop blocks: the real frame went out one scale time after its target, which made the gaps alternate, and work longer than half an interval dropped source frames and stretched the interval estimate | C (host model of the loop) | model: gaps of 17.67/15.73 ms; a heavy 60→120 case gave 91.6 fps with 140 dropped frames | the real frame is rendered before the wait, so only the flip is paced (3 back buffers); the pacer measures generate+render cost and only generates when it fits 75% of half an interval, re-measuring every 120 skipped frames |
+
+Still open: overlapping GPU work with the wait (asynchronous submission) would let x2 run when the work is longer than half an interval. That is perf work for after real-hardware numbers exist.

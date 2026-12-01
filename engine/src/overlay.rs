@@ -27,7 +27,9 @@ use crate::gpu::{Buffer, Finish, Gpu};
 use crate::layout::{Rect, row_pitch};
 use crate::scale::{Scaler, Scaling, Target};
 
-const BACK_BUFFERS: u32 = 2;
+/// Three, so one frame can be rendered ahead (paced frame generation) while another is
+/// still on screen and a third waits for its vblank.
+const BACK_BUFFERS: u32 = 3;
 
 pub struct Overlay {
     window: HWND,
@@ -124,6 +126,19 @@ impl Overlay {
         size: (u32, u32),
         scaler: Scaler,
     ) -> Result<i64> {
+        self.render(gpu, frame, size, scaler)?;
+        self.flip()
+    }
+
+    /// Scales `frame` into the next back buffer without showing it, so a paced frame can
+    /// be prepared ahead and shown at the right moment with [`Overlay::flip`].
+    pub fn render(
+        &mut self,
+        gpu: &mut Gpu,
+        frame: &Buffer,
+        size: (u32, u32),
+        scaler: Scaler,
+    ) -> Result<()> {
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
         let (output, texture) = (&self.output, &self.back_buffers[index]);
         let (width, height, pitch) = (self.width, self.height, self.pitch);
@@ -144,7 +159,12 @@ impl Overlay {
                         row_pitch: pitch,
                     },
                 )
-            })?;
+            })
+    }
+
+    /// Shows the last rendered back buffer on the next vblank. Returns the time of the
+    /// present call on the capture clock.
+    pub fn flip(&mut self) -> Result<i64> {
         unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }
             .ok()
             .context("Present failed")?;
