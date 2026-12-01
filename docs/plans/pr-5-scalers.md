@@ -29,3 +29,16 @@ Goal: choose how the game image is resized onto the overlay: `--scaler nearest|i
 
 - NVIDIA Image Scaling (NIS): next, if FSR alone is not enough. It needs its coefficient tables vendored.
 - Cursor drawing and clipping: a follow-up PR (5b), because it touches system cursor state.
+
+## Interrogate review
+
+3 adversaries (2 Sonnet, 1 Opus).
+
+| Finding | Found by | Proof | Fix |
+| --- | --- | --- | --- |
+| FSR ran at 1:1 (a game at monitor resolution, with FSR as the default) and changed the image | C | host test: `effective` returned FSR at 1920x1080 → 1920x1080; a numpy port changed 10333 of 15360 pixels (34.4 dB) | 1:1 is a plain copy for every scaler (`one_to_one_leaves_the_image_unchanged` on WARP) |
+| Nearest sampled at pixel corners, not centres, so a 3-to-5 mapping was lopsided | B | transliteration: 2→3 gave `[0,0,1]` instead of `[0,1,1]` | centre mapping `(2o+1)·src / (2·rect)`; WARP test for 3→5 |
+| No test placed bilinear or FSR with bars, odd sizes, or a reused intermediate | C | probe: every bilinear and FSR test case had rect (0, 0) and filled the target | C's `bars_and_intermediate_reuse_match_an_exact_target` added |
+
+Also: `fit_integer` falls back to `fit` for a 0-sized source (B noted it; it was not counted as a finding).
+No findings in the FSR gather emulation: A and C each compared it with clamped `Texture2D.Gather` in float32 (0 mismatches over 86752 and 7 size pairs). C showed the PSNR test fails for all 23 wrong gather orders.

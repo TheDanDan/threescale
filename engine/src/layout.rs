@@ -36,7 +36,7 @@ pub fn fit(source: (u32, u32), output: (u32, u32)) -> Rect {
 /// pixel becomes an identical square. Shrinks with `fit` if even 1x does not fit.
 pub fn fit_integer(source: (u32, u32), output: (u32, u32)) -> Rect {
     let factor = (output.0 / source.0.max(1)).min(output.1 / source.1.max(1));
-    if factor == 0 {
+    if factor == 0 || source.0 == 0 || source.1 == 0 {
         return fit(source, output);
     }
     let (width, height) = (source.0 * factor, source.1 * factor);

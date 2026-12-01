@@ -43,8 +43,9 @@ void main(uint3 id : SV_DispatchThreadID)
         uint oy = id.y - rect_y;
         if (mode == 0)
         {
-            uint sx = min(ox * src_width / rect_width, src_width - 1);
-            uint sy = min(oy * src_height / rect_height, src_height - 1);
+            // Pixel-centre mapping: floor((o + 0.5) * src / rect), exact in integers.
+            uint sx = min((2 * ox + 1) * src_width / (2 * rect_width), src_width - 1);
+            uint sy = min((2 * oy + 1) * src_height / (2 * rect_height), src_height - 1);
             colour = source.Load((sy * src_width + sx) * 4) | 0xff000000;
         }
         else

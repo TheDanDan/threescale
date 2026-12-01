@@ -31,9 +31,11 @@ impl Scaler {
         }
     }
 
-    /// The scaler that actually runs: FSR only upscales.
+    /// The scaler that actually runs: a plain copy at 1:1, and FSR only when upscaling.
     pub fn effective(&self, source: (u32, u32), rect: Rect) -> Scaler {
         match self {
+            // 1:1 is a copy; FSR would still filter and sharpen the image.
+            _ if (rect.width, rect.height) == source => Scaler::Nearest,
             Scaler::Fsr { .. } if rect.width < source.0 || rect.height < source.1 => {
                 Scaler::Bilinear
             }
@@ -305,6 +307,11 @@ mod gpu {
                     assert_eq!(at(&out, x, y), expected, "integer at ({x}, {y})");
                 }
             }
+            // 3 wide to 5 wide is not a whole factor: pixel centres map 0,0,1,2,2.
+            let out = scale(&mut gpu, &mut scaling, &source, (5, 4), Scaler::Nearest);
+            let row: Vec<_> = (0..5).map(|x| at(&out, x, 0)).collect();
+            let expected: Vec<_> = [0, 0, 1, 2, 2].iter().map(|&x| at(&source, x, 0)).collect();
+            assert_eq!(row, expected, "nearest must sample pixel centres");
             let out = scale(&mut gpu, &mut scaling, &source, (6, 4), Scaler::Nearest);
             for y in 0..4 {
                 for x in 0..6 {
@@ -340,6 +347,59 @@ mod gpu {
                         );
                     }
                 }
+            }
+        }
+
+        /// Bilinear and FSR placed with bars (odd sizes, non-zero rect offset), and the FSR
+        /// intermediate reused across a shrink and a regrow, must equal the same scaler run into
+        /// a target exactly the rect's size, with black outside.
+        #[test]
+        fn bars_and_intermediate_reuse_match_an_exact_target() {
+            let mut gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+            let mut scaling = Scaling::new(&gpu).unwrap();
+            let fsr = Scaler::Fsr { sharpness: 0.2 };
+            let big = scene(61, 37);
+            let small = scene(23, 13);
+            for scaler in [Scaler::Bilinear, fsr] {
+                for (source, out) in [(&big, (203, 97)), (&small, (77, 59)), (&big, (203, 97))] {
+                    let rect = scaler.placement((source.width, source.height), out);
+                    assert!(rect.x > 0 || rect.y > 0, "{rect:?} has no bars");
+                    let barred = scale(&mut gpu, &mut scaling, source, out, scaler);
+                    let exact = scale(
+                        &mut gpu,
+                        &mut scaling,
+                        source,
+                        (rect.width, rect.height),
+                        scaler,
+                    );
+                    for y in 0..out.1 {
+                        for x in 0..out.0 {
+                            let inside = (rect.x..rect.x + rect.width).contains(&x)
+                                && (rect.y..rect.y + rect.height).contains(&y);
+                            let expected = if inside {
+                                at(&exact, x - rect.x, y - rect.y)
+                            } else {
+                                [0, 0, 0]
+                            };
+                            assert_eq!(
+                                at(&barred, x, y),
+                                expected,
+                                "{scaler:?} {out:?} at ({x}, {y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn one_to_one_leaves_the_image_unchanged() {
+            let mut gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+            let mut scaling = Scaling::new(&gpu).unwrap();
+            let source = scene(61, 37);
+            for scaler in [Scaler::Bilinear, Scaler::Fsr { sharpness: 0.0 }] {
+                let out = scale(&mut gpu, &mut scaling, &source, (61, 37), scaler);
+                assert_eq!(out.pixels, source.pixels, "{scaler:?} changed a 1:1 image");
             }
         }
 
@@ -395,6 +455,14 @@ mod tests {
         );
         assert!("fsr:-1".parse::<Scaler>().is_err());
         assert!("lanczos".parse::<Scaler>().is_err());
+    }
+
+    #[test]
+    fn one_to_one_is_a_plain_copy_for_every_scaler() {
+        // A 1920x1080 game on a 1920x1080 monitor is not an upscale: FSR must not run.
+        let fsr = Scaler::Fsr { sharpness: 0.2 };
+        let rect = fsr.placement((1920, 1080), (1920, 1080));
+        assert_eq!(fsr.effective((1920, 1080), rect), Scaler::Nearest);
     }
 
     #[test]
