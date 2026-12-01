@@ -32,6 +32,22 @@ pub fn fit(source: (u32, u32), output: (u32, u32)) -> Rect {
     }
 }
 
+/// The source scaled by the largest whole-number factor that fits, centred: every source
+/// pixel becomes an identical square. Shrinks with `fit` if even 1x does not fit.
+pub fn fit_integer(source: (u32, u32), output: (u32, u32)) -> Rect {
+    let factor = (output.0 / source.0.max(1)).min(output.1 / source.1.max(1));
+    if factor == 0 || source.0 == 0 || source.1 == 0 {
+        return fit(source, output);
+    }
+    let (width, height) = (source.0 * factor, source.1 * factor);
+    Rect {
+        x: (output.0 - width) / 2,
+        y: (output.1 - height) / 2,
+        width,
+        height,
+    }
+}
+
 /// Bytes per output row, rounded up to the 256-byte pitch D3D12 copies require.
 pub fn row_pitch(width: u32) -> u32 {
     (width * 4).div_ceil(256) * 256
@@ -99,6 +115,41 @@ mod tests {
                 width: 1,
                 height: 1080
             }
+        );
+    }
+
+    #[test]
+    fn integer_fit_uses_the_largest_whole_factor() {
+        assert_eq!(
+            fit_integer((3, 2), (10, 10)),
+            Rect {
+                x: 0,
+                y: 2,
+                width: 9,
+                height: 6
+            }
+        );
+        assert_eq!(
+            fit_integer((1280, 720), (2560, 1440)),
+            Rect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440
+            }
+        );
+        assert_eq!(
+            fit_integer((1280, 720), (1920, 1080)),
+            Rect {
+                x: 320,
+                y: 180,
+                width: 1280,
+                height: 720
+            }
+        );
+        assert_eq!(
+            fit_integer((3840, 2160), (1920, 1080)),
+            fit((3840, 2160), (1920, 1080))
         );
     }
 
