@@ -1,6 +1,8 @@
 //! ThreeScale engine. Everything that touches the GPU is Windows-only. Image
 //! utilities, metrics and CPU baselines build everywhere so they test on any host.
 
+#[cfg(windows)]
+pub mod capture;
 pub mod framegen;
 #[cfg(windows)]
 pub mod gpu;
