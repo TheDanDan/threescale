@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -50,7 +51,23 @@ impl WindowCapture {
         GraphicsCaptureSession::IsSupported().unwrap_or(false)
     }
 
+    /// Captures one window.
     pub fn new(window: HWND) -> Result<Self> {
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item =
+            unsafe { interop.CreateForWindow(window) }.context("the window cannot be captured")?;
+        Self::from_item(item)
+    }
+
+    /// Captures a whole monitor, as it appears on screen.
+    pub fn monitor(monitor: HMONITOR) -> Result<Self> {
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item = unsafe { interop.CreateForMonitor(monitor) }
+            .context("the monitor cannot be captured")?;
+        Self::from_item(item)
+    }
+
+    fn from_item(item: GraphicsCaptureItem) -> Result<Self> {
         ensure!(
             Self::is_supported(),
             "Windows.Graphics.Capture is not supported on this system"
@@ -60,9 +77,6 @@ impl WindowCapture {
         let winrt_device: IDirect3DDevice =
             unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?.cast()?;
 
-        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem =
-            unsafe { interop.CreateForWindow(window) }.context("the window cannot be captured")?;
         let size = item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
@@ -228,7 +242,9 @@ fn d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     ))
 }
 
-/// Visible top-level windows whose title contains `needle` (case-insensitive).
+/// Visible top-level windows whose title contains `needle` (case-insensitive). If any
+/// title equals `needle` (case-insensitive), only those are returned, so a title that is
+/// part of a longer one ("Notepad" inside "Notepad++") can still be picked.
 pub fn find_windows(needle: &str) -> Vec<(HWND, String)> {
     struct Search {
         needle: String,
@@ -252,7 +268,23 @@ pub fn find_windows(needle: &str) -> Vec<(HWND, String)> {
         found: Vec::new(),
     };
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
-    search.found
+    prefer_exact(search.found, needle)
+}
+
+/// Keeps only exact (case-insensitive) title matches when there are any.
+pub fn prefer_exact<T>(found: Vec<(T, String)>, needle: &str) -> Vec<(T, String)> {
+    let needle = needle.to_lowercase();
+    if found
+        .iter()
+        .any(|(_, title)| title.to_lowercase() == needle)
+    {
+        found
+            .into_iter()
+            .filter(|(_, title)| title.to_lowercase() == needle)
+            .collect()
+    } else {
+        found
+    }
 }
 
 /// Fails unless frames keep arriving with increasing timestamps.
@@ -272,6 +304,20 @@ pub fn check_timestamps(frames: &[CapturedFrame]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exact_title_wins_over_longer_titles_containing_it() {
+        let found = vec![
+            (1, "Notepad".to_string()),
+            (2, "Notepad++".to_string()),
+            (3, "Untitled - Notepad".to_string()),
+        ];
+        assert_eq!(
+            prefer_exact(found.clone(), "notepad"),
+            vec![(1, "Notepad".to_string())]
+        );
+        assert_eq!(prefer_exact(found.clone(), "note").len(), 3);
+    }
     use windows::Win32::Foundation::{COLORREF, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,

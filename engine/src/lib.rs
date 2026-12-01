@@ -7,6 +7,9 @@ pub mod framegen;
 #[cfg(windows)]
 pub mod gpu;
 pub mod image;
+pub mod layout;
 pub mod metrics;
+#[cfg(windows)]
+pub mod overlay;
 #[cfg(windows)]
 pub mod shaders;

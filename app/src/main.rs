@@ -1,12 +1,15 @@
-//! ThreeScale command line. Today: `threescale [--warp]` checks the GPU, and
-//! `threescale capture` records a window to PNGs (a debug tool for the capture stage).
-//! The overlay, scaling and frame generation arrive in later PRs.
+//! ThreeScale command line:
+//! - `threescale [--warp]` checks the GPU.
+//! - `threescale capture --window <title>` records a window to PNGs (debug tool).
+//! - `threescale scale --window <title>` shows the window full screen through the
+//!   click-through overlay and reports capture-to-present latency.
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("capture") => capture(&args[1..]),
+        Some("scale") => scale(&args[1..]),
         _ => device_check(&args),
     }
 }
@@ -33,7 +36,7 @@ fn device_check(args: &[String]) -> anyhow::Result<()> {
 #[cfg(windows)]
 fn capture(args: &[String]) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
-    use engine::capture::{WindowCapture, check_timestamps, find_windows};
+    use engine::capture::{WindowCapture, check_timestamps};
     use std::time::Duration;
 
     let mut title = None;
@@ -51,18 +54,10 @@ fn capture(args: &[String]) -> anyhow::Result<()> {
     }
     let title =
         title.context("usage: threescale capture --window <title> [--frames N] [--out DIR]")?;
-    let matches = find_windows(&title);
-    let (window, name) = match matches.as_slice() {
-        [] => bail!("no visible window title contains {title:?}"),
-        [only] => only.clone(),
-        many => {
-            let names: Vec<&str> = many.iter().map(|(_, name)| name.as_str()).collect();
-            bail!(
-                "{} windows match {title:?}: {names:?}; be more specific",
-                many.len()
-            )
-        }
-    };
+    if frames == 0 {
+        bail!("--frames must be at least 1");
+    }
+    let (window, name) = pick_window(&title)?;
     println!("capturing {name:?}");
     std::fs::create_dir_all(&out)?;
     let mut capture = WindowCapture::new(window)?;
@@ -94,6 +89,104 @@ fn capture(args: &[String]) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Picks the one visible window whose title contains `title`.
+#[cfg(windows)]
+fn pick_window(title: &str) -> anyhow::Result<(windows::Win32::Foundation::HWND, String)> {
+    let matches = engine::capture::find_windows(title);
+    match matches.as_slice() {
+        [] => anyhow::bail!("no visible window title contains {title:?}"),
+        [only] => Ok(only.clone()),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(_, name)| name.as_str()).collect();
+            anyhow::bail!(
+                "{} windows match {title:?}: {names:?}; be more specific",
+                many.len()
+            )
+        }
+    }
+}
+
+/// `threescale scale --window <title> [--seconds N] [--warp]`
+#[cfg(windows)]
+fn scale(args: &[String]) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    use engine::capture::WindowCapture;
+    use engine::gpu::{AdapterChoice, Gpu};
+    use engine::overlay::{Overlay, pump_messages};
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    let mut title = None;
+    let mut seconds = None;
+    let mut adapter = AdapterChoice::Hardware;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let mut value = || iter.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--window" => title = Some(value()?.clone()),
+            "--seconds" => {
+                seconds = Some(
+                    value()?
+                        .parse::<f64>()
+                        .context("--seconds must be a number")?,
+                )
+            }
+            "--warp" => adapter = AdapterChoice::Warp,
+            other => bail!("unknown argument {other}"),
+        }
+    }
+    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--warp]")?;
+    let (window, name) = pick_window(&title)?;
+    let mut gpu = Gpu::new(adapter)?;
+    let mut overlay = Overlay::over_monitor_of(&gpu, window)?;
+    let mut capture = WindowCapture::new(window)?;
+    let (w, h) = overlay.size();
+    println!(
+        "scaling {name:?} to {w}x{h} on {}; close the window or press Ctrl+C to stop",
+        gpu.adapter_name
+    );
+
+    let started = Instant::now();
+    let mut latencies_ms = Vec::new();
+    while seconds.is_none_or(|limit| started.elapsed().as_secs_f64() < limit) {
+        pump_messages();
+        if !unsafe { IsWindow(Some(window)) }.as_bool() {
+            println!("the window closed");
+            break;
+        }
+        let Some(frame) = capture.next_frame(Duration::from_millis(100))? else {
+            continue;
+        };
+        let size = (frame.image.width, frame.image.height);
+        let input = gpu.input(&frame.image.pixels)?;
+        let presented = overlay.present(&mut gpu, &input, size)?;
+        latencies_ms.push((presented - frame.system_time) as f64 / 10_000.0);
+    }
+    report_latency(&latencies_ms, started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Latency here is from the compositor handing us a frame to our Present call.
+/// It leaves out the wait for vblank and scan-out, which a hardware probe would add.
+#[cfg(windows)]
+fn report_latency(latencies_ms: &[f64], seconds: f64) {
+    if latencies_ms.is_empty() {
+        println!("no frames presented");
+        return;
+    }
+    let mut sorted = latencies_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
+    println!(
+        "{} frames, {:.1} fps; capture to present: p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+        sorted.len(),
+        sorted.len() as f64 / seconds,
+        at(0.5),
+        at(0.95),
+        at(1.0)
+    );
 }
 
 #[cfg(not(windows))]
