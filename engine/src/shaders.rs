@@ -1,2 +1,13 @@
-pub const TEST_PATTERN: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/common/test_pattern.dxil"));
+macro_rules! shader {
+    ($path:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $path, ".dxil"))
+    };
+}
+
+pub const TEST_PATTERN: &[u8] = shader!("common/test_pattern");
+pub const COPY: &[u8] = shader!("common/copy");
+pub const LUMA: &[u8] = shader!("framegen/luma");
+pub const DOWNSAMPLE: &[u8] = shader!("framegen/downsample");
+pub const FLOW_MATCH: &[u8] = shader!("framegen/flow_match");
+pub const FLOW_MEDIAN: &[u8] = shader!("framegen/flow_median");
+pub const FLOW_WARP: &[u8] = shader!("framegen/flow_warp");

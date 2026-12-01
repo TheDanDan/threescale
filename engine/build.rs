@@ -6,7 +6,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SHADERS: &[(&str, &str)] = &[("common/test_pattern.hlsl", "cs_6_0")];
+const SHADERS: &[(&str, &str)] = &[
+    ("common/test_pattern.hlsl", "cs_6_0"),
+    ("common/copy.hlsl", "cs_6_0"),
+    ("framegen/luma.hlsl", "cs_6_0"),
+    ("framegen/downsample.hlsl", "cs_6_0"),
+    ("framegen/flow_match.hlsl", "cs_6_0"),
+    ("framegen/flow_median.hlsl", "cs_6_0"),
+    ("framegen/flow_warp.hlsl", "cs_6_0"),
+];
 
 fn main() {
     let shader_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shaders");
@@ -45,7 +53,9 @@ fn main() {
 
 fn compile(dxc: &Path, input: &Path, output: &Path, profile: &str) {
     let status = Command::new(dxc)
-        .args(["-T", profile, "-E", "main", "-HV", "2021", "-WX", "-Fo"])
+        .args(["-T", profile, "-E", "main", "-HV", "2021", "-WX", "-I"])
+        .arg(input.parent().unwrap())
+        .arg("-Fo")
         .arg(output)
         .arg(input)
         .status()

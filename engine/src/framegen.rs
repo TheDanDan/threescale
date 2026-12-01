@@ -6,6 +6,8 @@ use anyhow::{Result, ensure};
 use crate::image::RgbaImage;
 
 pub mod flow;
+#[cfg(windows)]
+pub mod gpu_flow;
 
 pub trait Interpolator {
     /// Short, stable name used in bench tables and CSV files.

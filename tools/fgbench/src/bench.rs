@@ -11,6 +11,8 @@ pub struct Options {
     pub factor: usize,
     pub runs: usize,
     pub csv: Option<PathBuf>,
+    /// Backend names to run; all when `None`.
+    pub only: Option<Vec<String>>,
 }
 
 /// One backend's result on one clip.
@@ -61,6 +63,12 @@ fn score_clip(name: &str, clip: &Path, options: &Options) -> Result<Vec<Row>> {
     );
     framegen::backends()
         .into_iter()
+        .filter(|b| {
+            options
+                .only
+                .as_ref()
+                .is_none_or(|only| only.iter().any(|n| n == b.name()))
+        })
         .map(|mut backend| score(name, backend.as_mut(), &frames, options))
         .collect()
 }
@@ -228,6 +236,7 @@ mod tests {
             factor: 2,
             runs: 1,
             csv: None,
+            only: None,
         };
         for mut backend in framegen::backends() {
             let row = score("static", backend.as_mut(), &frames, &options).unwrap();
@@ -243,6 +252,7 @@ mod tests {
             factor: 2,
             runs: 1,
             csv: None,
+            only: None,
         };
         let blend = score("fade", &mut framegen::LinearBlend, &frames, &options).unwrap();
         let repeat = score("fade", &mut framegen::RepeatPrevious, &frames, &options).unwrap();
@@ -272,6 +282,7 @@ mod tests {
             factor: 2,
             runs: 1,
             csv: None,
+            only: None,
         };
         let rows = run(&corpus, &options).unwrap();
         assert!(!rows.is_empty() && rows.iter().all(|r| r.clip == "good"));
@@ -285,6 +296,7 @@ mod tests {
             factor: 3,
             runs: 1,
             csv: None,
+            only: None,
         };
         let row = score("static", &mut framegen::LinearBlend, &frames, &options).unwrap();
         assert_eq!(row.frames, 4);

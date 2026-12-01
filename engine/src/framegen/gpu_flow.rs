@@ -1,0 +1,303 @@
+//! Candidate A on the GPU: the same algorithm as `flow.rs`, one compute kernel per
+//! step. `flow.rs` is the reference; tests hold this port to it.
+
+use anyhow::{Result, ensure};
+
+use super::flow::{BLOCK, MIN_LEVEL_SIZE};
+use super::{Interpolator, same_size};
+use crate::gpu::{AdapterChoice, Buffer, Dispatch, Gpu, Input, Kernel};
+use crate::image::RgbaImage;
+use crate::shaders;
+
+pub struct GpuFlow {
+    adapter: AdapterChoice,
+    state: Option<State>,
+}
+
+struct State {
+    gpu: Gpu,
+    luma: Kernel,
+    downsample: Kernel,
+    matcher: Kernel,
+    median: Kernel,
+    warp: Kernel,
+}
+
+#[derive(Clone, Copy)]
+struct Level {
+    width: u32,
+    height: u32,
+    cols: u32,
+    rows: u32,
+}
+
+impl GpuFlow {
+    pub fn new(adapter: AdapterChoice) -> Self {
+        Self {
+            adapter,
+            state: None,
+        }
+    }
+
+    fn state(&mut self) -> Result<&mut State> {
+        if self.state.is_none() {
+            let gpu = Gpu::new(self.adapter)?;
+            self.state = Some(State {
+                luma: gpu.kernel(shaders::LUMA)?,
+                downsample: gpu.kernel(shaders::DOWNSAMPLE)?,
+                matcher: gpu.kernel(shaders::FLOW_MATCH)?,
+                median: gpu.kernel(shaders::FLOW_MEDIAN)?,
+                warp: gpu.kernel(shaders::FLOW_WARP)?,
+                gpu,
+            });
+        }
+        Ok(self.state.as_mut().unwrap())
+    }
+}
+
+impl Interpolator for GpuFlow {
+    fn name(&self) -> &str {
+        "flow-gpu"
+    }
+
+    fn interpolate(&mut self, previous: &RgbaImage, next: &RgbaImage, t: f32) -> Result<RgbaImage> {
+        same_size(previous, next)?;
+        ensure!((0.0..=1.0).contains(&t), "t must be in [0, 1], got {t}");
+        self.state()?.interpolate(previous, next, t)
+    }
+}
+
+/// Same pyramid shape as the CPU reference: halve until the short side would drop below the minimum.
+fn levels(width: u32, height: u32) -> Vec<Level> {
+    let block = BLOCK as u32;
+    let level = |width: u32, height: u32| Level {
+        width,
+        height,
+        cols: width.div_ceil(block),
+        rows: height.div_ceil(block),
+    };
+    let mut levels = vec![level(width, height)];
+    loop {
+        let last = *levels.last().unwrap();
+        if (last.width.min(last.height) / 2) < MIN_LEVEL_SIZE as u32 {
+            break;
+        }
+        levels.push(level(last.width / 2, last.height / 2));
+    }
+    levels
+}
+
+/// A dispatch that owns its constants and argument lists until submission.
+struct Step<'a> {
+    kernel: &'a Kernel,
+    constants: Vec<u32>,
+    inputs: Vec<&'a Input>,
+    buffers: Vec<&'a Buffer>,
+    groups: [u32; 3],
+}
+
+fn groups(width: u32, height: u32) -> [u32; 3] {
+    [width.div_ceil(8), height.div_ceil(8), 1]
+}
+
+impl State {
+    fn interpolate(&mut self, previous: &RgbaImage, next: &RgbaImage, t: f32) -> Result<RgbaImage> {
+        let gpu = &self.gpu;
+        let levels = levels(previous.width, previous.height);
+        let previous_input = gpu.input(&previous.pixels)?;
+        let next_input = gpu.input(&next.pixels)?;
+        let plane = |l: &Level| gpu.buffer(u64::from(l.width * l.height) * 4);
+        let field = |l: &Level| gpu.buffer(u64::from(l.cols * l.rows) * 8);
+        let a: Vec<Buffer> = levels.iter().map(plane).collect::<Result<_>>()?;
+        let b: Vec<Buffer> = levels.iter().map(plane).collect::<Result<_>>()?;
+        let forward: Vec<Buffer> = levels.iter().map(field).collect::<Result<_>>()?;
+        let backward: Vec<Buffer> = levels.iter().map(field).collect::<Result<_>>()?;
+        let finest = levels[0];
+        let forward_final = field(&finest)?;
+        let backward_final = field(&finest)?;
+        let output = gpu.buffer(u64::from(finest.width * finest.height) * 4)?;
+
+        let mut steps: Vec<Step> = Vec::new();
+        let mut push = |kernel, constants, inputs, buffers, groups| {
+            steps.push(Step {
+                kernel,
+                constants,
+                inputs,
+                buffers,
+                groups,
+            });
+        };
+
+        let size = [finest.width, finest.height];
+        push(
+            &self.luma,
+            size.to_vec(),
+            vec![&previous_input],
+            vec![&a[0]],
+            groups(finest.width, finest.height),
+        );
+        push(
+            &self.luma,
+            size.to_vec(),
+            vec![&next_input],
+            vec![&b[0]],
+            groups(finest.width, finest.height),
+        );
+        for i in 1..levels.len() {
+            let (src, dst) = (levels[i - 1], levels[i]);
+            let c = vec![src.width, src.height, dst.width, dst.height];
+            push(
+                &self.downsample,
+                c.clone(),
+                vec![],
+                vec![&a[i - 1], &a[i]],
+                groups(dst.width, dst.height),
+            );
+            push(
+                &self.downsample,
+                c,
+                vec![],
+                vec![&b[i - 1], &b[i]],
+                groups(dst.width, dst.height),
+            );
+        }
+        for i in (0..levels.len()).rev() {
+            let l = levels[i];
+            let (prior_cols, prior_rows, has_prior) =
+                levels.get(i + 1).map_or((1, 1, 0), |p| (p.cols, p.rows, 1));
+            let c = vec![
+                l.width,
+                l.height,
+                l.cols,
+                l.rows,
+                prior_cols,
+                prior_rows,
+                has_prior,
+                u32::from(i == 0),
+            ];
+            // With no coarser level the prior is unused; bind this level's own output as a placeholder.
+            let prior_f = forward.get(i + 1).unwrap_or(&forward[i]);
+            let prior_b = backward.get(i + 1).unwrap_or(&backward[i]);
+            push(
+                &self.matcher,
+                c.clone(),
+                vec![],
+                vec![&a[i], &b[i], prior_f, &forward[i]],
+                groups(l.cols, l.rows),
+            );
+            push(
+                &self.matcher,
+                c,
+                vec![],
+                vec![&b[i], &a[i], prior_b, &backward[i]],
+                groups(l.cols, l.rows),
+            );
+        }
+        let c = vec![finest.width, finest.height, finest.cols, finest.rows];
+        push(
+            &self.median,
+            c.clone(),
+            vec![],
+            vec![&forward[0], &a[0], &b[0], &forward_final],
+            groups(finest.cols, finest.rows),
+        );
+        push(
+            &self.median,
+            c,
+            vec![],
+            vec![&backward[0], &b[0], &a[0], &backward_final],
+            groups(finest.cols, finest.rows),
+        );
+        push(
+            &self.warp,
+            vec![
+                finest.width,
+                finest.height,
+                finest.cols,
+                finest.rows,
+                t.to_bits(),
+            ],
+            vec![&previous_input, &next_input],
+            vec![&forward_final, &backward_final, &output],
+            groups(finest.width, finest.height),
+        );
+
+        let dispatches: Vec<Dispatch> = steps
+            .iter()
+            .map(|step| Dispatch {
+                kernel: step.kernel,
+                constants: &step.constants,
+                inputs: &step.inputs,
+                buffers: &step.buffers,
+                groups: step.groups,
+            })
+            .collect();
+        let pixels = self.gpu.run_and_read(&dispatches, &output)?;
+        RgbaImage::new(previous.width, previous.height, pixels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framegen::flow::BlockFlow;
+    use crate::metrics::psnr;
+
+    fn texture(x: f32, y: f32) -> [u8; 3] {
+        let r = 128.0
+            + 60.0 * (x * 0.11).sin() * (y * 0.07).cos()
+            + 40.0 * (x * 0.031 + y * 0.023).sin();
+        let g = 128.0 + 70.0 * (x * 0.05 - y * 0.09).sin();
+        let b = 128.0 + 70.0 * (y * 0.13 + x * 0.02).cos();
+        [r, g, b].map(|v| v.clamp(0.0, 255.0) as u8)
+    }
+
+    fn shifted(w: u32, h: u32, dx: f32, dy: f32) -> RgbaImage {
+        let pixels = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let [r, g, b] = texture(x as f32 + 0.5 - dx, y as f32 + 0.5 - dy);
+                [r, g, b, 255]
+            })
+            .collect();
+        RgbaImage::new(w, h, pixels).unwrap()
+    }
+
+    #[test]
+    fn pyramid_shape_matches_the_cpu_reference() {
+        let shapes: Vec<_> = levels(960, 540)
+            .iter()
+            .map(|l| (l.width, l.height))
+            .collect();
+        assert_eq!(
+            shapes,
+            [
+                (960, 540),
+                (480, 270),
+                (240, 135),
+                (120, 67),
+                (60, 33),
+                (30, 16)
+            ]
+        );
+    }
+
+    #[test]
+    fn gpu_matches_the_cpu_reference_on_warp() {
+        let mut gpu = GpuFlow::new(AdapterChoice::Warp);
+        for (w, h, dx, dy, t) in [
+            (128, 96, 6.0, -3.0, 0.5),
+            (120, 72, 3.5, 2.0, 1.0 / 3.0),
+            (96, 64, 0.0, 0.0, 0.5),
+        ] {
+            let (a, b) = (shifted(w, h, 0.0, 0.0), shifted(w, h, dx, dy));
+            let reference = BlockFlow.interpolate(&a, &b, t).unwrap();
+            let ported = gpu.interpolate(&a, &b, t).unwrap();
+            let agreement = psnr(&reference, &ported).unwrap();
+            assert!(
+                agreement > 45.0,
+                "{w}x{h} shift ({dx}, {dy}) t={t}: GPU vs CPU {agreement:.2} dB"
+            );
+        }
+    }
+}
