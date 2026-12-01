@@ -61,11 +61,17 @@ impl Interpolator for LinearBlend {
 
 /// Every backend the bench knows, in table order: the two baselines, then candidates.
 pub fn backends() -> Vec<Box<dyn Interpolator>> {
-    vec![
+    #[allow(unused_mut)]
+    let mut all: Vec<Box<dyn Interpolator>> = vec![
         Box::new(RepeatPrevious),
         Box::new(LinearBlend),
         Box::new(flow::BlockFlow),
-    ]
+    ];
+    #[cfg(windows)]
+    all.push(Box::new(gpu_flow::GpuFlow::new(
+        crate::gpu::AdapterChoice::Any,
+    )));
+    all
 }
 
 pub(crate) fn same_size(a: &RgbaImage, b: &RgbaImage) -> Result<()> {

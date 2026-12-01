@@ -63,6 +63,10 @@ impl Interpolator for GpuFlow {
     fn interpolate(&mut self, previous: &RgbaImage, next: &RgbaImage, t: f32) -> Result<RgbaImage> {
         same_size(previous, next)?;
         ensure!((0.0..=1.0).contains(&t), "t must be in [0, 1], got {t}");
+        if previous.width == 0 || previous.height == 0 {
+            // Nothing to dispatch; GPU buffers have a minimum size, so answer like the CPU does.
+            return RgbaImage::new(previous.width, previous.height, Vec::new());
+        }
         self.state()?.interpolate(previous, next, t)
     }
 }
@@ -261,6 +265,15 @@ mod tests {
             })
             .collect();
         RgbaImage::new(w, h, pixels).unwrap()
+    }
+
+    #[test]
+    fn empty_frames_give_an_empty_frame_like_the_cpu() {
+        let empty = RgbaImage::new(0, 5, Vec::new()).unwrap();
+        let out = GpuFlow::new(AdapterChoice::Warp)
+            .interpolate(&empty, &empty, 0.5)
+            .unwrap();
+        assert_eq!((out.width, out.height, out.pixels.len()), (0, 5, 0));
     }
 
     #[test]

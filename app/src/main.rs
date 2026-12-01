@@ -54,6 +54,9 @@ fn capture(args: &[String]) -> anyhow::Result<()> {
     }
     let title =
         title.context("usage: threescale capture --window <title> [--frames N] [--out DIR]")?;
+    if frames == 0 {
+        bail!("--frames must be at least 1");
+    }
     let (window, name) = pick_window(&title)?;
     println!("capturing {name:?}");
     std::fs::create_dir_all(&out)?;

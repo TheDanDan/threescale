@@ -274,7 +274,19 @@ mod tests {
             }
         );
 
-        let mut capture = WindowCapture::new(overlay.window()).unwrap();
+        // Windows.Graphics.Capture will not capture a click-through tool window, so read
+        // the whole monitor and look at the overlay's area: this is what the user sees.
+        let monitor = unsafe { MonitorFromWindow(overlay.window(), MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        assert!(unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool());
+        let origin = (
+            (area.left - info.rcMonitor.left) as u32,
+            (area.top - info.rcMonitor.top) as u32,
+        );
+        let mut capture = WindowCapture::monitor(monitor).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             overlay.present(&mut gpu, &frame, (2, 1)).unwrap();
@@ -282,10 +294,12 @@ mod tests {
             if let Some(shot) = capture.next_frame(Duration::from_millis(50)).unwrap() {
                 let image = &shot.image;
                 let at = |x: u32, y: u32| {
+                    let (x, y) = (origin.0 + x, origin.1 + y);
                     let i = ((y * image.width + x) * 4) as usize;
                     [image.pixels[i], image.pixels[i + 1], image.pixels[i + 2]]
                 };
-                if (image.width, image.height) == (256, 256)
+                if image.width >= origin.0 + 256
+                    && image.height >= origin.1 + 256
                     && at(64, 128) == [255, 0, 0]
                     && at(192, 128) == [0, 0, 255]
                     && at(128, 20) == [0, 0, 0]

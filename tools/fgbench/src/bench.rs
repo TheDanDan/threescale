@@ -33,6 +33,19 @@ const PSNR_CAP: f64 = 100.0;
 pub fn run(corpus: &Path, options: &Options) -> Result<Vec<Row>> {
     ensure!(options.factor >= 2, "--factor must be at least 2");
     ensure!(options.runs >= 1, "--runs must be at least 1");
+    if let Some(only) = &options.only {
+        let known: Vec<String> = framegen::backends()
+            .iter()
+            .map(|b| b.name().to_string())
+            .collect();
+        for name in only {
+            ensure!(
+                known.contains(name),
+                "unknown backend {name:?} in --only; known: {}",
+                known.join(", ")
+            );
+        }
+    }
     let mut rows = Vec::new();
     let mut skipped = 0;
     for clip in clips(corpus)? {
@@ -300,5 +313,22 @@ mod tests {
         };
         let row = score("static", &mut framegen::LinearBlend, &frames, &options).unwrap();
         assert_eq!(row.frames, 4);
+    }
+
+    #[test]
+    fn an_unknown_only_name_is_an_error() {
+        let dir = std::env::temp_dir().join("fgbench-unknown-only");
+        let _ = std::fs::create_dir_all(&dir);
+        let options = Options {
+            factor: 2,
+            runs: 1,
+            csv: None,
+            only: Some(vec!["flow-cpu".into(), "flwo-cpu".into()]),
+        };
+        let Err(error) = run(&dir, &options) else {
+            panic!("a misspelled backend name was accepted");
+        };
+        let error = error.to_string();
+        assert!(error.contains("flwo-cpu"), "{error}");
     }
 }

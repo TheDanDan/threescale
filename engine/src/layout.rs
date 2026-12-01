@@ -19,10 +19,14 @@ pub fn fit(source: (u32, u32), output: (u32, u32)) -> Rect {
     } else {
         ((oh * sw + sh / 2) / sh, oh)
     };
-    let (width, height) = (width.min(ow) as u32, height.min(oh) as u32);
+    // An extreme aspect ratio must still get at least one pixel each way.
+    let (width, height) = (
+        width.clamp(1, ow.max(1)) as u32,
+        height.clamp(1, oh.max(1)) as u32,
+    );
     Rect {
-        x: (output.0 - width) / 2,
-        y: (output.1 - height) / 2,
+        x: output.0.saturating_sub(width) / 2,
+        y: output.1.saturating_sub(height) / 2,
         width,
         height,
     }
@@ -72,6 +76,28 @@ mod tests {
                 y: 0,
                 width: 1800,
                 height: 1440
+            }
+        );
+    }
+
+    #[test]
+    fn extreme_aspect_ratios_keep_at_least_one_pixel() {
+        assert_eq!(
+            fit((10000, 1), (1920, 1080)),
+            Rect {
+                x: 0,
+                y: 539,
+                width: 1920,
+                height: 1
+            }
+        );
+        assert_eq!(
+            fit((1, 10000), (1920, 1080)),
+            Rect {
+                x: 959,
+                y: 0,
+                width: 1,
+                height: 1080
             }
         );
     }
