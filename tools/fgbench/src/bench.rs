@@ -40,7 +40,7 @@ pub fn run(corpus: &Path, options: &Options) -> Result<Vec<Row>> {
             "{name}: needs more than {} frames",
             options.factor
         );
-        for mut backend in framegen::baselines() {
+        for mut backend in framegen::backends() {
             rows.push(score(&name, backend.as_mut(), &frames, options)?);
         }
     }
@@ -190,7 +190,7 @@ mod tests {
             runs: 1,
             csv: None,
         };
-        for mut backend in framegen::baselines() {
+        for mut backend in framegen::backends() {
             let row = score("static", backend.as_mut(), &frames, &options).unwrap();
             assert_eq!(row.frames, 2);
             assert_eq!(row.psnr_mean, PSNR_CAP);
