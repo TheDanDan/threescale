@@ -5,7 +5,7 @@
 //! and compares them with the real ones.
 //!
 //!   fgbench synth <out_dir>                       write the synthetic corpus
-//!   fgbench run <corpus_dir> [--factor 2] [--runs 3] [--csv <file>]
+//!   fgbench run <corpus_dir> [--factor 2] [--runs 3] [--csv <file>] [--only flow-cpu,blend]
 
 mod bench;
 mod synth;
@@ -28,6 +28,8 @@ fn main() -> Result<()> {
                 factor: flag(&args, "--factor")?.unwrap_or(2),
                 runs: flag(&args, "--runs")?.unwrap_or(3),
                 csv: flag::<PathBuf>(&args, "--csv")?,
+                only: flag::<String>(&args, "--only")?
+                    .map(|names| names.split(',').map(str::to_owned).collect()),
             };
             if cfg!(debug_assertions) {
                 eprintln!("warning: debug build; timings are meaningless. Use --release.");
@@ -39,7 +41,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: fgbench synth <out_dir> | fgbench run <corpus_dir> [--factor 2] [--runs 3] [--csv <file>]"
+            "usage: fgbench synth <out_dir> | fgbench run <corpus_dir> [--factor 2] [--runs 3] [--csv <file>] [--only a,b]"
         ),
     }
     Ok(())

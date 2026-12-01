@@ -19,13 +19,13 @@ use anyhow::{Result, ensure};
 use super::{Interpolator, same_size};
 use crate::image::RgbaImage;
 
-const BLOCK: usize = 8;
+pub(crate) const BLOCK: usize = 8;
 /// Search around the vector handed down from the coarser level.
 const SEARCH_RADIUS: isize = 4;
 /// Search around zero at every level, so a coarse-level mistake (aliasing, a
 /// small object lost in downsampling) never hides a small motion.
 const ZERO_SEARCH_RADIUS: isize = 8;
-const MIN_LEVEL_SIZE: usize = 24;
+pub(crate) const MIN_LEVEL_SIZE: usize = 24;
 /// A median-filtered vector replaces the matched one only if it matches nearly as well.
 const MEDIAN_TOLERANCE: f32 = 1.1;
 /// Extra cost per pixel of vector change, in luma units, so flat areas do not wander.
