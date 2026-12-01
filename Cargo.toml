@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["app", "engine"]
+members = ["app", "engine", "tools/fgbench"]
 
 [workspace.package]
 version = "0.1.0"

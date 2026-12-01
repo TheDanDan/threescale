@@ -1,0 +1,10 @@
+[package]
+name = "fgbench"
+description = "Offline frame generation bench: rebuilds dropped frames and scores them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+engine = { path = "../../engine" }
