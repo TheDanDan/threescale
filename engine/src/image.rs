@@ -74,19 +74,15 @@ pub fn compare(expected: &RgbaImage, actual: &RgbaImage) -> Option<Mismatch> {
             actual: (actual.width, actual.height),
         });
     }
-    let pairs = || {
-        expected
-            .pixels
-            .chunks_exact(4)
-            .zip(actual.pixels.chunks_exact(4))
-    };
+    let (expected_pixels, _) = expected.pixels.as_chunks::<4>();
+    let (actual_pixels, _) = actual.pixels.as_chunks::<4>();
+    let pairs = || expected_pixels.iter().zip(actual_pixels);
     let first = pairs().position(|(e, a)| e != a)?;
-    let (e, a) = pairs().nth(first).unwrap();
     Some(Mismatch::Pixel {
         x: first as u32 % expected.width,
         y: first as u32 / expected.width,
-        expected: e.try_into().unwrap(),
-        actual: a.try_into().unwrap(),
+        expected: expected_pixels[first],
+        actual: actual_pixels[first],
         differing_pixels: pairs().filter(|(e, a)| e != a).count(),
     })
 }
