@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["app", "engine"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/TheDanDan/threescale"
+
+[workspace.dependencies]
+anyhow = "1"
+png = "0.18"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
