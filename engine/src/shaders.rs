@@ -11,3 +11,4 @@ pub const DOWNSAMPLE: &[u8] = shader!("framegen/downsample");
 pub const FLOW_MATCH: &[u8] = shader!("framegen/flow_match");
 pub const FLOW_MEDIAN: &[u8] = shader!("framegen/flow_median");
 pub const FLOW_WARP: &[u8] = shader!("framegen/flow_warp");
+pub const BLIT: &[u8] = shader!("present/blit");

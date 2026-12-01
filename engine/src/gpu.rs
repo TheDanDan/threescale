@@ -18,7 +18,9 @@ use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
@@ -41,8 +43,8 @@ pub enum AdapterChoice {
 
 pub struct Gpu {
     pub adapter_name: String,
-    device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    pub(crate) device: ID3D12Device,
+    pub(crate) queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     fence_value: u64,
     root_signature: ID3D12RootSignature,
@@ -73,6 +75,22 @@ pub struct Dispatch<'a> {
     pub inputs: &'a [&'a Input],
     pub buffers: &'a [&'a Buffer],
     pub groups: [u32; 3],
+}
+
+/// What a submission does after its dispatches.
+pub(crate) enum Finish<'a> {
+    Nothing,
+    /// Copy a buffer into a readback resource.
+    Readback(&'a Buffer, &'a ID3D12Resource),
+    /// Copy a pitched RGBA8 buffer into a texture that sits in the PRESENT state,
+    /// such as a swap chain back buffer.
+    CopyToTexture {
+        source: &'a Buffer,
+        texture: &'a ID3D12Resource,
+        width: u32,
+        height: u32,
+        row_pitch: u32,
+    },
 }
 
 impl Gpu {
@@ -145,8 +163,7 @@ impl Gpu {
 
     /// Records every dispatch in order, with a UAV barrier after each, runs them and waits.
     pub fn run(&mut self, dispatches: &[Dispatch]) -> Result<()> {
-        self.record_and_wait(dispatches, None)?;
-        Ok(())
+        self.record_and_wait(dispatches, Finish::Nothing)
     }
 
     /// Like [`Gpu::run`], then copies `output` back to the CPU.
@@ -158,7 +175,7 @@ impl Gpu {
             D3D12_RESOURCE_FLAG_NONE,
             D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
-        self.record_and_wait(dispatches, Some((output, &readback)))?;
+        self.record_and_wait(dispatches, Finish::Readback(output, &readback))?;
         let mut bytes = vec![0u8; output.size as usize];
         unsafe {
             let mut mapped = std::ptr::null_mut();
@@ -173,10 +190,10 @@ impl Gpu {
         Ok(bytes)
     }
 
-    fn record_and_wait(
+    pub(crate) fn record_and_wait(
         &mut self,
         dispatches: &[Dispatch],
-        copy: Option<(&Buffer, &ID3D12Resource)>,
+        finish: Finish,
     ) -> Result<()> {
         let allocator: ID3D12CommandAllocator = unsafe {
             self.device
@@ -230,13 +247,73 @@ impl Gpu {
                 list.Dispatch(x, y, z);
                 list.ResourceBarrier(&[uav_barrier()]);
             }
-            if let Some((output, readback)) = copy {
-                list.ResourceBarrier(&[transition(
-                    &output.resource,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                list.CopyBufferRegion(readback, 0, &output.resource, 0, output.size);
+            match finish {
+                Finish::Nothing => {}
+                Finish::Readback(output, readback) => {
+                    list.ResourceBarrier(&[transition(
+                        &output.resource,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyBufferRegion(readback, 0, &output.resource, 0, output.size);
+                }
+                Finish::CopyToTexture {
+                    source,
+                    texture,
+                    width,
+                    height,
+                    row_pitch,
+                } => {
+                    ensure!(
+                        row_pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0,
+                        "row pitch {row_pitch} is not 256-byte aligned"
+                    );
+                    ensure!(
+                        u64::from(row_pitch) * u64::from(height) <= source.size,
+                        "source buffer too small for {width}x{height}"
+                    );
+                    list.ResourceBarrier(&[
+                        transition(
+                            &source.resource,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                        transition(
+                            texture,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ]);
+                    let destination = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: borrow_com(texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: borrow_com(&source.resource),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    Width: width,
+                                    Height: height,
+                                    Depth: 1,
+                                    RowPitch: row_pitch,
+                                },
+                            },
+                        },
+                    };
+                    list.CopyTextureRegion(&destination, 0, 0, 0, &from, None);
+                    list.ResourceBarrier(&[transition(
+                        texture,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                    )]);
+                }
             }
             list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);

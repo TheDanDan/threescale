@@ -14,6 +14,7 @@ const SHADERS: &[(&str, &str)] = &[
     ("framegen/flow_match.hlsl", "cs_6_0"),
     ("framegen/flow_median.hlsl", "cs_6_0"),
     ("framegen/flow_warp.hlsl", "cs_6_0"),
+    ("present/blit.hlsl", "cs_6_0"),
 ];
 
 fn main() {

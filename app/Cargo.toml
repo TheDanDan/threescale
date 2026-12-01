@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 engine = { path = "../engine" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
