@@ -6,15 +6,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SHADERS: &[(&str, &str)] = &[
-    ("common/test_pattern.hlsl", "cs_6_0"),
-    ("common/copy.hlsl", "cs_6_0"),
-    ("framegen/luma.hlsl", "cs_6_0"),
-    ("framegen/downsample.hlsl", "cs_6_0"),
-    ("framegen/flow_match.hlsl", "cs_6_0"),
-    ("framegen/flow_median.hlsl", "cs_6_0"),
-    ("framegen/flow_warp.hlsl", "cs_6_0"),
-    ("present/blit.hlsl", "cs_6_0"),
+/// Our own shaders build with HLSL 2021 and warnings as errors.
+const STRICT: Language = Language::Strict;
+/// Shaders that include the vendored FSR 1 headers, which target older HLSL and are not ours
+/// to change: HLSL 2018, warnings allowed.
+const VENDORED: Language = Language::Vendored;
+
+#[derive(Clone, Copy)]
+enum Language {
+    Strict,
+    Vendored,
+}
+
+const SHADERS: &[(&str, &str, Language)] = &[
+    ("common/test_pattern.hlsl", "cs_6_0", STRICT),
+    ("common/copy.hlsl", "cs_6_0", STRICT),
+    ("framegen/luma.hlsl", "cs_6_0", STRICT),
+    ("framegen/downsample.hlsl", "cs_6_0", STRICT),
+    ("framegen/flow_match.hlsl", "cs_6_0", STRICT),
+    ("framegen/flow_median.hlsl", "cs_6_0", STRICT),
+    ("framegen/flow_warp.hlsl", "cs_6_0", STRICT),
+    ("scale/blit.hlsl", "cs_6_0", STRICT),
+    ("scale/fsr_easu.hlsl", "cs_6_0", VENDORED),
+    ("scale/fsr_rcas.hlsl", "cs_6_0", VENDORED),
 ];
 
 fn main() {
@@ -31,13 +45,13 @@ fn main() {
     let allow_empty = env::var_os("THREESCALE_ALLOW_EMPTY_SHADERS").is_some();
     let dxc = find_dxc();
 
-    for (source, profile) in SHADERS {
+    for &(source, profile, language) in SHADERS {
         let input = shader_root.join(source);
         let output = out_dir.join(Path::new(source).with_extension("dxil"));
         fs::create_dir_all(output.parent().unwrap()).unwrap();
 
         match &dxc {
-            Some(dxc) => compile(dxc, &input, &output, profile),
+            Some(dxc) => compile(dxc, &shader_root, &input, &output, profile, language),
             None if targets_windows && !allow_empty => panic!(
                 "dxc.exe not found. Install the Windows SDK or set DXC to the path of dxc.exe \
                  (or THREESCALE_ALLOW_EMPTY_SHADERS=1 to type-check without shaders)."
@@ -52,10 +66,25 @@ fn main() {
     }
 }
 
-fn compile(dxc: &Path, input: &Path, output: &Path, profile: &str) {
-    let status = Command::new(dxc)
-        .args(["-T", profile, "-E", "main", "-HV", "2021", "-WX", "-I"])
+fn compile(
+    dxc: &Path,
+    root: &Path,
+    input: &Path,
+    output: &Path,
+    profile: &str,
+    language: Language,
+) {
+    let mut command = Command::new(dxc);
+    command.args(["-T", profile, "-E", "main"]);
+    match language {
+        Language::Strict => command.args(["-HV", "2021", "-WX"]),
+        Language::Vendored => command.args(["-HV", "2018"]),
+    };
+    let status = command
+        .arg("-I")
         .arg(input.parent().unwrap())
+        .arg("-I")
+        .arg(root.join("third_party"))
         .arg("-Fo")
         .arg(output)
         .arg(input)

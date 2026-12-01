@@ -22,9 +22,9 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, w};
 
-use crate::gpu::{Buffer, Dispatch, Finish, Gpu, Input, Kernel};
-use crate::layout::{Rect, fit, row_pitch};
-use crate::shaders;
+use crate::gpu::{Buffer, Finish, Gpu, Input};
+use crate::layout::{Rect, row_pitch};
+use crate::scale::{Scaler, Scaling, Target};
 
 const BACK_BUFFERS: u32 = 2;
 
@@ -36,7 +36,7 @@ pub struct Overlay {
     height: u32,
     pitch: u32,
     output: Buffer,
-    blit: Kernel,
+    scaling: Scaling,
 }
 
 impl Overlay {
@@ -96,7 +96,7 @@ impl Overlay {
             height,
             pitch,
             output: gpu.buffer(u64::from(pitch) * u64::from(height))?,
-            blit: gpu.kernel(shaders::BLIT)?,
+            scaling: Scaling::new(gpu)?,
         })
     }
 
@@ -108,43 +108,42 @@ impl Overlay {
         (self.width, self.height)
     }
 
-    /// Where a `source`-sized frame lands on this overlay.
-    pub fn placement(&self, source: (u32, u32)) -> Rect {
-        fit(source, (self.width, self.height))
+    /// Where a `source`-sized frame lands on this overlay with `scaler`.
+    pub fn placement(&self, source: (u32, u32), scaler: Scaler) -> Rect {
+        scaler.placement(source, (self.width, self.height))
     }
 
-    /// Scales `frame` (packed RGBA8, `size` pixels) onto the overlay and presents it
-    /// on the next vblank. Returns the time of the present call, in 100 ns ticks of
-    /// the same clock as capture timestamps.
-    pub fn present(&mut self, gpu: &mut Gpu, frame: &Input, size: (u32, u32)) -> Result<i64> {
-        let rect = self.placement(size);
+    /// Scales `frame` (packed RGBA8, `size` pixels) onto the overlay with `scaler` and
+    /// presents it on the next vblank. Returns the time of the present call, in 100 ns
+    /// ticks of the same clock as capture timestamps.
+    pub fn present(
+        &mut self,
+        gpu: &mut Gpu,
+        frame: &Input,
+        size: (u32, u32),
+        scaler: Scaler,
+    ) -> Result<i64> {
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
-        gpu.record_and_wait(
-            &[Dispatch {
-                kernel: &self.blit,
-                constants: &[
-                    size.0,
-                    size.1,
-                    self.width,
-                    self.height,
-                    self.pitch / 4,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                ],
-                inputs: &[frame],
-                buffers: &[&self.output],
-                groups: [self.width.div_ceil(8), self.height.div_ceil(8), 1],
-            }],
-            Finish::CopyToTexture {
-                source: &self.output,
-                texture: &self.back_buffers[index],
-                width: self.width,
-                height: self.height,
-                row_pitch: self.pitch,
-            },
-        )?;
+        let (output, texture) = (&self.output, &self.back_buffers[index]);
+        let (width, height, pitch) = (self.width, self.height, self.pitch);
+        let target = Target {
+            buffer: output,
+            size: (width, height),
+            pitch_pixels: pitch / 4,
+        };
+        self.scaling
+            .with_dispatches(gpu, frame, size, scaler, target, |gpu, dispatches| {
+                gpu.record_and_wait(
+                    dispatches,
+                    Finish::CopyToTexture {
+                        source: output,
+                        texture,
+                        width,
+                        height,
+                        row_pitch: pitch,
+                    },
+                )
+            })?;
         unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }
             .ok()
             .context("Present failed")?;
@@ -265,7 +264,7 @@ mod tests {
         let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
         let frame = gpu.input(&bytes).unwrap();
         assert_eq!(
-            overlay.placement((2, 1)),
+            overlay.placement((2, 1), Scaler::Nearest),
             Rect {
                 x: 0,
                 y: 64,
@@ -289,7 +288,9 @@ mod tests {
         let mut capture = WindowCapture::monitor(monitor).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            overlay.present(&mut gpu, &frame, (2, 1)).unwrap();
+            overlay
+                .present(&mut gpu, &frame, (2, 1), Scaler::Nearest)
+                .unwrap();
             pump_messages();
             if let Some(shot) = capture.next_frame(Duration::from_millis(50)).unwrap() {
                 let image = &shot.image;

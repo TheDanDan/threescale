@@ -11,5 +11,6 @@ pub mod layout;
 pub mod metrics;
 #[cfg(windows)]
 pub mod overlay;
+pub mod scale;
 #[cfg(windows)]
 pub mod shaders;

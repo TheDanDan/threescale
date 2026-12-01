@@ -108,7 +108,7 @@ fn pick_window(title: &str) -> anyhow::Result<(windows::Win32::Foundation::HWND,
     }
 }
 
-/// `threescale scale --window <title> [--seconds N] [--warp]`
+/// `threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--warp]`
 #[cfg(windows)]
 fn scale(args: &[String]) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
@@ -121,6 +121,9 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
     let mut title = None;
     let mut seconds = None;
     let mut adapter = AdapterChoice::Hardware;
+    let mut scaler = engine::scale::Scaler::Fsr {
+        sharpness: engine::scale::Scaler::DEFAULT_FSR_SHARPNESS,
+    };
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let mut value = || iter.next().with_context(|| format!("{arg} needs a value"));
@@ -134,17 +137,18 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
                 )
             }
             "--warp" => adapter = AdapterChoice::Warp,
+            "--scaler" => scaler = value()?.parse()?,
             other => bail!("unknown argument {other}"),
         }
     }
-    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--warp]")?;
+    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--warp]")?;
     let (window, name) = pick_window(&title)?;
     let mut gpu = Gpu::new(adapter)?;
     let mut overlay = Overlay::over_monitor_of(&gpu, window)?;
     let mut capture = WindowCapture::new(window)?;
     let (w, h) = overlay.size();
     println!(
-        "scaling {name:?} to {w}x{h} on {}; close the window or press Ctrl+C to stop",
+        "scaling {name:?} to {w}x{h} with {scaler:?} on {}; close the window or press Ctrl+C to stop",
         gpu.adapter_name
     );
 
@@ -161,7 +165,7 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
         };
         let size = (frame.image.width, frame.image.height);
         let input = gpu.input(&frame.image.pixels)?;
-        let presented = overlay.present(&mut gpu, &input, size)?;
+        let presented = overlay.present(&mut gpu, &input, size, scaler)?;
         latencies_ms.push((presented - frame.system_time) as f64 / 10_000.0);
     }
     report_latency(&latencies_ms, started.elapsed().as_secs_f64());
