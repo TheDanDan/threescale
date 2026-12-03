@@ -1,13 +1,16 @@
 // One thread per output pixel: occlusion-aware bidirectional warp at time t.
+// The flow fields may be computed on a frame shrunk by `divisor`; positions are scaled
+// down to look them up and the vectors scaled back up. With divisor 1 this is exact.
 #include "flow_common.hlsli"
 
 cbuffer Params : register(b0)
 {
-    int width;
+    int width;   // frame size
     int height;
-    int cols;
+    int cols;    // flow field size, in blocks of the shrunk frame
     int rows;
     float t;
+    float divisor;
 };
 
 RWStructuredBuffer<float2> forward : register(u0);
@@ -39,11 +42,16 @@ float4 sample_rgba(RWByteAddressBuffer frame, float x, float y)
     return top * (1.0 - wy) + bottom * wy;
 }
 
+// Flow vector at frame position (x, y), in frame pixels.
+float2 flow_at(RWStructuredBuffer<float2> field, float x, float y)
+{
+    return field_sample(field, cols, rows, x / divisor, y / divisor) * divisor;
+}
+
 float round_trip_error(bool forward_first, float x, float y)
 {
-    float2 v = forward_first ? field_sample(forward, cols, rows, x, y) : field_sample(backward, cols, rows, x, y);
-    float2 w = forward_first ? field_sample(backward, cols, rows, x + v.x, y + v.y)
-                             : field_sample(forward, cols, rows, x + v.x, y + v.y);
+    float2 v = forward_first ? flow_at(forward, x, y) : flow_at(backward, x, y);
+    float2 w = forward_first ? flow_at(backward, x + v.x, y + v.y) : flow_at(forward, x + v.x, y + v.y);
     return length(v + w);
 }
 
@@ -57,8 +65,8 @@ void main(uint3 id : SV_DispatchThreadID)
     float s = 1.0 - t;
     float px = x + 0.5;
     float py = y + 0.5;
-    float2 f01 = field_sample(forward, cols, rows, px, py);
-    float2 f10 = field_sample(backward, cols, rows, px, py);
+    float2 f01 = flow_at(forward, px, py);
+    float2 f10 = flow_at(backward, px, py);
     float2 to_prev = -s * t * f01 + t * t * f10;
     float2 to_next = s * s * f01 - t * s * f10;
     float2 q0 = float2(px, py) + to_prev;

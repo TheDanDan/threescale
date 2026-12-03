@@ -24,7 +24,7 @@ const RELEARN_AGREEMENT: f64 = 0.25;
 const REFRESH_TOLERANCE: f64 = 0.9;
 /// Generating and rendering must fit in this share of half an interval, or the loop falls
 /// behind, drops source frames and stretches the interval it is pacing to.
-const WORK_BUDGET: f64 = 0.75;
+pub const WORK_BUDGET: f64 = 0.75;
 /// After this many frames skipped for cost, forget the cost and measure again: the game or
 /// the GPU load may have changed.
 const REMEASURE_AFTER: u32 = 120;
