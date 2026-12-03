@@ -13,6 +13,7 @@
 //! one's writes. Unused slots are bound to small dummy buffers.
 
 use std::mem::ManuallyDrop;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Foundation::HANDLE;
@@ -41,8 +42,17 @@ pub enum AdapterChoice {
     Any,
 }
 
+/// WARP compiles a pipeline's shader lazily, inside `ExecuteCommandLists`, and its JIT is
+/// not safe when several queues on the process's one WARP device do that at the same time:
+/// a CI crash dump showed an access violation in `d3d10warp!JITRenderContext::CompileShaderInternal`
+/// with other threads compiling the same pipeline. Submissions to WARP therefore go one at a
+/// time, process-wide. Hardware adapters are not serialized.
+static WARP_SUBMISSIONS: Mutex<()> = Mutex::new(());
+
 pub struct Gpu {
     pub adapter_name: String,
+    /// The device is Microsoft's software rasterizer (see [`WARP_SUBMISSIONS`]).
+    software: bool,
     pub(crate) device: ID3D12Device,
     pub(crate) queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -105,6 +115,8 @@ impl Gpu {
             }
         };
         let adapter_name = adapter_name(&adapter)?;
+        let software =
+            unsafe { adapter.GetDesc1() }?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
 
         let mut device: Option<ID3D12Device> = None;
         unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }
@@ -124,6 +136,7 @@ impl Gpu {
 
         Ok(Self {
             adapter_name,
+            software,
             device,
             queue,
             fence,
@@ -324,9 +337,8 @@ impl Gpu {
                 }
             }
             list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
         }
-        self.wait_idle()
+        self.submit_and_wait(&list)
     }
 
     /// Runs a compute shader that writes one packed RGBA8 `u32` per pixel into a raw
@@ -379,8 +391,20 @@ impl Gpu {
             // The buffer is in COMMON between submissions and is promoted to COPY_DEST implicitly.
             list.CopyBufferRegion(&buffer.resource, 0, &staging.resource, 0, data.len() as u64);
             list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
         }
+        self.submit_and_wait(&list)
+    }
+
+    /// Executes a closed command list and waits for it, one submission at a time on WARP.
+    fn submit_and_wait(&mut self, list: &ID3D12GraphicsCommandList) -> Result<()> {
+        // The guard only orders submissions; a panic elsewhere while it was held leaves
+        // nothing to repair, so a poisoned lock is still usable.
+        let _turn: Option<MutexGuard<()>> = self.software.then(|| {
+            WARP_SUBMISSIONS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
+        unsafe { self.queue.ExecuteCommandLists(&[Some(list.cast()?)]) };
         self.wait_idle()
     }
 

@@ -180,6 +180,44 @@ pub fn frame_times(presents: &[i64]) -> Option<FrameTimes> {
     })
 }
 
+/// Frame times as the display showed them, from (present count, vblank time) samples
+/// such as DXGI frame statistics. Several presents between two samples share the gap
+/// evenly. A sample whose count or time does not move forward from the last good sample
+/// is dropped, and the next gap is measured from that last good sample.
+pub fn displayed_frame_times(samples: &[(u32, i64)]) -> Option<FrameTimes> {
+    let mut gaps = Vec::new();
+    let mut shown = 0u64;
+    let mut span = 0i64;
+    let &(mut c0, mut t0) = samples.first()?;
+    for &(c1, t1) in &samples[1..] {
+        let presents = c1.wrapping_sub(c0);
+        if presents == 0 || presents > u32::MAX / 2 || t1 <= t0 {
+            // Not forward from the last good sample (a repeat, or a count or time that went
+            // backwards): drop it and keep measuring from the last good one.
+            continue;
+        }
+        if presents <= 1000 {
+            let gap_ms = (t1 - t0) as f64 * 1000.0 / TICKS_PER_SECOND as f64 / f64::from(presents);
+            gaps.extend(std::iter::repeat_n(gap_ms, presents as usize));
+            shown += u64::from(presents);
+            span += t1 - t0;
+        }
+        // A jump of more than 1000 presents is a reset, not frames; start again from here.
+        (c0, t0) = (c1, t1);
+    }
+    if gaps.is_empty() {
+        return None;
+    }
+    gaps.sort_by(f64::total_cmp);
+    let at = |q: f64| gaps[((gaps.len() - 1) as f64 * q).round() as usize];
+    Some(FrameTimes {
+        fps: shown as f64 * TICKS_PER_SECOND as f64 / span as f64,
+        p50_ms: at(0.5),
+        p95_ms: at(0.95),
+        p99_ms: at(0.99),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +381,56 @@ mod tests {
         pacer.on_work(12 * MS);
         pacer.reset();
         assert!(pacer.work.is_some(), "the cost survives a size change");
+    }
+
+    #[test]
+    fn displayed_frame_times_follow_the_vblanks() {
+        // 30 fps on 100 Hz shows frames for 3, 3, 4 refreshes: 30, 30, 40 ms.
+        let mut samples = Vec::new();
+        let mut t = 0;
+        for i in 0..300u32 {
+            samples.push((i, t));
+            t += [300_000, 300_000, 400_000][i as usize % 3];
+        }
+        let stats = displayed_frame_times(&samples).unwrap();
+        assert!((stats.fps - 30.0).abs() < 0.1, "{stats:?}");
+        assert!(
+            (stats.p50_ms - 30.0).abs() < 0.01 && (stats.p99_ms - 40.0).abs() < 0.01,
+            "{stats:?}"
+        );
+        // A sample that skips two presents spreads its gap over both; repeats are ignored.
+        let stats = displayed_frame_times(&[(1, 0), (1, 0), (3, 333_334), (4, 500_000)]).unwrap();
+        assert!((stats.p50_ms - 16.6667).abs() < 0.01, "{stats:?}");
+        assert!((stats.fps - 60.0).abs() < 0.01, "{stats:?}");
+        assert_eq!(displayed_frame_times(&[(5, 10)]), None);
+    }
+
+    #[test]
+    fn a_sample_that_goes_back_in_time_is_dropped() {
+        // 100 Hz, one present per vblank; present 3 reports a time before present 2's.
+        let samples = [
+            (1, 0),
+            (2, 100_000),
+            (3, 50_000),
+            (4, 300_000),
+            (5, 400_000),
+        ];
+        let stats = displayed_frame_times(&samples).unwrap();
+        assert!((stats.fps - 100.0).abs() < 0.01, "{stats:?}");
+        assert!((stats.p99_ms - 10.0).abs() < 0.01, "{stats:?}");
+        // A count that goes backwards is dropped the same way.
+        let samples = [(1, 0), (2, 100_000), (1, 150_000), (3, 200_000)];
+        let stats = displayed_frame_times(&samples).unwrap();
+        assert!((stats.fps - 100.0).abs() < 0.01, "{stats:?}");
+        // Counts wrap around u32.
+        let samples = [
+            (u32::MAX - 1, 0),
+            (u32::MAX, 100_000),
+            (0, 200_000),
+            (1, 300_000),
+        ];
+        let stats = displayed_frame_times(&samples).unwrap();
+        assert!((stats.fps - 100.0).abs() < 0.01, "{stats:?}");
     }
 
     #[test]

@@ -18,6 +18,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: GPU concurrency stress, each scenario five times
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($name in "devices_alone", "uploads_and_readbacks", "kernels_alone", "bilinear_scaling", "fsr_scaling", "flow_interpolation") {
+            for ($i = 1; $i -le 5; $i++) {
+              cargo test -q --release -p engine --test stress -- --ignored --exact $name
+              if ($LASTEXITCODE -ne 0) { $failed += "$name run $i ($LASTEXITCODE)" }
+            }
+          }
+          if ($failed.Count -gt 0) { Write-Error ("stress failures: " + ($failed -join ", ")); exit 1 }
       - name: Bench runs on the synthetic corpus
         run: |
           cargo run --release -p fgbench -- synth corpus

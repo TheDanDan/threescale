@@ -117,7 +117,7 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
     use engine::framegen::gpu_flow::Flow;
     use engine::gpu::{AdapterChoice, Gpu};
     use engine::overlay::{Overlay, now_100ns, pump_messages, refresh_period};
-    use engine::pacing::{Pacer, TICKS_PER_SECOND, frame_times};
+    use engine::pacing::{Pacer, TICKS_PER_SECOND, displayed_frame_times, frame_times};
     use std::time::{Duration, Instant};
     use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
@@ -176,6 +176,8 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
     let started = Instant::now();
     let mut latencies_ms = Vec::new();
     let mut presents = Vec::new();
+    // (present count, vblank time) as the display reports them.
+    let mut displayed: Vec<(u32, i64)> = Vec::new();
     let mut generated_count = 0usize;
     while seconds.is_none_or(|limit| started.elapsed().as_secs_f64() < limit) {
         pump_messages();
@@ -218,6 +220,11 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             )?;
             overlay.render(&mut gpu, middle, size, scaler)?;
             let at = overlay.flip()?;
+            if let Some(sample) = overlay.last_displayed()
+                && displayed.last().is_none_or(|(count, _)| *count != sample.0)
+            {
+                displayed.push(sample);
+            }
             overlay.render(&mut gpu, &buffers[newest], size, scaler)?;
             pacer.on_work(now_100ns() - work_started);
             presents.push(at);
@@ -228,13 +235,23 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             overlay.present(&mut gpu, &buffers[newest], size, scaler)?
         };
         presents.push(presented);
+        if let Some(sample) = overlay.last_displayed()
+            && displayed.last().is_none_or(|(count, _)| *count != sample.0)
+        {
+            displayed.push(sample);
+        }
         have_previous = true;
-        latencies_ms.push((presented - frame.system_time) as f64 / 10_000.0);
+        latencies_ms.push((presented - frame.arrived) as f64 / 10_000.0);
     }
     report_latency(&latencies_ms, started.elapsed().as_secs_f64());
-    if let Some(stats) = frame_times(&presents) {
+    // What the display showed, from DXGI; the present calls only say when we handed frames over.
+    let (source, stats) = match displayed_frame_times(&displayed) {
+        Some(stats) => ("displayed", Some(stats)),
+        None => ("present calls", frame_times(&presents)),
+    };
+    if let Some(stats) = stats {
         println!(
-            "output {:.1} fps ({} generated of {} presents); frame time p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
+            "output {:.1} fps ({} generated of {} presents); frame time ({source}) p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
             stats.fps,
             generated_count,
             presents.len(),
@@ -265,7 +282,7 @@ fn wait_until(target: i64, now: impl Fn() -> i64) {
     }
 }
 
-/// Latency here is from the compositor handing us a frame to our Present call.
+/// Latency here is from receiving a captured frame to our Present call for it.
 /// It leaves out the wait for vblank and scan-out, which a hardware probe would add.
 #[cfg(windows)]
 fn report_latency(latencies_ms: &[f64], seconds: f64) {
@@ -277,7 +294,7 @@ fn report_latency(latencies_ms: &[f64], seconds: f64) {
     sorted.sort_by(f64::total_cmp);
     let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
     println!(
-        "{} frames, {:.1} fps; capture to present: p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+        "{} frames, {:.1} fps; frame arrival to present: p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
         sorted.len(),
         sorted.len() as f64 / seconds,
         at(0.5),
