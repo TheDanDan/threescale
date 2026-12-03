@@ -162,6 +162,14 @@ impl Overlay {
             })
     }
 
+    /// The latest present the display has shown, as (present count, vblank time on the
+    /// capture clock), from DXGI's frame statistics. `None` until DXGI has any.
+    pub fn last_displayed(&self) -> Option<(u32, i64)> {
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.ok()?;
+        (stats.SyncQPCTime > 0).then(|| (stats.PresentCount, qpc_to_100ns(stats.SyncQPCTime)))
+    }
+
     /// Shows the last rendered back buffer on the next vblank. Returns the time of the
     /// present call on the capture clock.
     pub fn flip(&mut self) -> Result<i64> {
@@ -183,9 +191,17 @@ impl Drop for Overlay {
 /// The capture clock: QueryPerformanceCounter in 100 ns ticks, the same base as
 /// `Direct3D11CaptureFrame::SystemRelativeTime`.
 pub fn now_100ns() -> i64 {
-    let (mut counter, mut frequency) = (0i64, 0i64);
+    let mut counter = 0i64;
     unsafe {
         let _ = QueryPerformanceCounter(&mut counter);
+    }
+    qpc_to_100ns(counter)
+}
+
+/// Converts a raw QueryPerformanceCounter value to capture-clock ticks.
+pub fn qpc_to_100ns(counter: i64) -> i64 {
+    let mut frequency = 0i64;
+    unsafe {
         let _ = QueryPerformanceFrequency(&mut frequency);
     }
     (i128::from(counter) * 10_000_000 / i128::from(frequency.max(1))) as i64

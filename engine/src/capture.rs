@@ -32,8 +32,12 @@ use crate::image::RgbaImage;
 /// One captured frame and when the compositor presented it.
 pub struct CapturedFrame {
     pub image: RgbaImage,
-    /// QueryPerformanceCounter-based system time, in 100 ns units.
+    /// When the compositor produced the frame: QueryPerformanceCounter-based system time,
+    /// in 100 ns units. Steady, so it paces well, but it can be slightly ahead of the
+    /// moment the frame reaches us.
     pub system_time: i64,
+    /// When `next_frame` received the frame, on the same clock. Latency is measured from here.
+    pub arrived: i64,
 }
 
 pub struct WindowCapture {
@@ -105,7 +109,8 @@ impl WindowCapture {
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if let Ok(frame) = self.pool.TryGetNextFrame() {
-                return self.read(&frame).map(Some);
+                let arrived = crate::overlay::now_100ns();
+                return self.read(&frame, arrived).map(Some);
             }
             if std::time::Instant::now() >= deadline {
                 return Ok(None);
@@ -117,6 +122,7 @@ impl WindowCapture {
     fn read(
         &mut self,
         frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+        arrived: i64,
     ) -> Result<CapturedFrame> {
         let content = frame.ContentSize()?;
         if (content.Width, content.Height) != self.size {
@@ -166,6 +172,7 @@ impl WindowCapture {
         Ok(CapturedFrame {
             image: RgbaImage::new(width, height, pixels)?,
             system_time,
+            arrived,
         })
     }
 
