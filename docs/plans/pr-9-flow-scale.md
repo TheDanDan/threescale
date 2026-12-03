@@ -20,3 +20,13 @@ I tested live on the RX 6600 with a 50 fps source, using `threescale scale --fra
 ## Not in this PR
 - Asynchronous generation, so that x2 is allowed the whole interval instead of half of it.
 - Capture straight into a GPU texture, with no CPU staging copy.
+
+## Interrogate (3 adversaries: A and B on Sonnet, C on Opus)
+
+No findings. Adversary C ported the shrink, `flow_at` and the warp to the host and checked them against the CPU reference:
+- **d = 1 is bit-identical** at 192x128 and 101x67.
+- **Bounds hold** at every size from 1x1 to 20x20 for d = 1..4.
+- **Uniform-shift vectors are right.** They line up to within 0.01 px when the shrunk shift is a whole number.
+- **The PSNR test passes** in the port: 192x128 gives d2 52.5 dB against full 48.6 dB.
+
+Noted quality cost, not a bug: at sizes not divisible by d, the last flow column covers a clamped box. At 257x193 with d = 4, the right edge loses about 3.8 dB.
