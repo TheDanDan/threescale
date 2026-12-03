@@ -109,12 +109,12 @@ fn pick_window(title: &str) -> anyhow::Result<(windows::Win32::Foundation::HWND,
     }
 }
 
-/// `threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--warp]`
+/// `threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--framegen 1|2] [--flow-scale auto|1|2|3|4] [--warp]`
 #[cfg(windows)]
 fn scale(args: &[String]) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
     use engine::capture::WindowCapture;
-    use engine::framegen::gpu_flow::Flow;
+    use engine::framegen::gpu_flow::{Flow, MAX_DIVISOR, auto_divisor};
     use engine::gpu::{AdapterChoice, Gpu};
     use engine::overlay::{Overlay, now_100ns, pump_messages, refresh_period};
     use engine::pacing::{Pacer, TICKS_PER_SECOND, displayed_frame_times, frame_times};
@@ -125,6 +125,8 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
     let mut seconds = None;
     let mut adapter = AdapterChoice::Hardware;
     let mut framegen = 1u32;
+    // None: pick from the frame size.
+    let mut flow_divisor: Option<u32> = None;
     let mut scaler = engine::scale::Scaler::Fsr {
         sharpness: engine::scale::Scaler::DEFAULT_FSR_SHARPNESS,
     };
@@ -141,6 +143,15 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
                 )
             }
             "--warp" => adapter = AdapterChoice::Warp,
+            "--flow-scale" => {
+                let text = value()?;
+                flow_divisor = match text.as_str() {
+                    "auto" => None,
+                    n => Some(n.parse().ok().filter(|d| (1..=MAX_DIVISOR).contains(d)).with_context(|| {
+                        format!("--flow-scale must be auto or 1 to {MAX_DIVISOR} (the flow runs at 1/N size), got {n}")
+                    })?),
+                };
+            }
             "--scaler" => scaler = value()?.parse()?,
             "--framegen" => {
                 framegen = value()?.parse().context("--framegen must be 1 or 2")?;
@@ -153,7 +164,7 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             other => bail!("unknown argument {other}"),
         }
     }
-    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--framegen 1|2] [--warp]")?;
+    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--framegen 1|2] [--flow-scale auto|1|2|3|4] [--warp]")?;
     let (window, name) = pick_window(&title)?;
     let mut gpu = Gpu::new(adapter)?;
     let mut overlay = Overlay::over_monitor_of(&gpu, window)?;
@@ -179,6 +190,10 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
     // (present count, vblank time) as the display reports them.
     let mut displayed: Vec<(u32, i64)> = Vec::new();
     let mut generated_count = 0usize;
+    // Where the x2 work goes, per generated frame, in ms.
+    let mut flow_ms = Vec::new();
+    let mut render_ms = Vec::new();
+    let mut flip_ms = Vec::new();
     while seconds.is_none_or(|limit| started.elapsed().as_secs_f64() < limit) {
         pump_messages();
         if !unsafe { IsWindow(Some(window)) }.as_bool() {
@@ -199,6 +214,17 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             generated = Some(gpu.buffer(bytes)?);
             have_previous = false;
             pacer.reset();
+            if framegen == 2 {
+                let divisor = flow_divisor.unwrap_or_else(|| auto_divisor(size));
+                flow.set_divisor(divisor)?;
+                println!(
+                    "{}x{} source: optical flow at {}x{} (1/{divisor})",
+                    size.0,
+                    size.1,
+                    size.0.div_ceil(divisor),
+                    size.1.div_ceil(divisor)
+                );
+            }
         }
         let buffers = &frames.as_ref().unwrap().1;
         newest ^= 1;
@@ -218,15 +244,22 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
                 0.5,
                 middle,
             )?;
+            let flowed = now_100ns();
             overlay.render(&mut gpu, middle, size, scaler)?;
+            let rendered = now_100ns();
             let at = overlay.flip()?;
+            let flipped = now_100ns();
             if let Some(sample) = overlay.last_displayed()
                 && displayed.last().is_none_or(|(count, _)| *count != sample.0)
             {
                 displayed.push(sample);
             }
             overlay.render(&mut gpu, &buffers[newest], size, scaler)?;
-            pacer.on_work(now_100ns() - work_started);
+            let done = now_100ns();
+            pacer.on_work(done - work_started);
+            flow_ms.push((flowed - work_started) as f64 / 10_000.0);
+            render_ms.push(((rendered - flowed) + (done - flipped)) as f64 / 10_000.0);
+            flip_ms.push((flipped - rendered) as f64 / 10_000.0);
             presents.push(at);
             generated_count += 1;
             wait_until(pacer.real_frame_at(at), now_100ns);
@@ -258,6 +291,21 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             stats.p50_ms,
             stats.p95_ms,
             stats.p99_ms
+        );
+    }
+    if framegen == 2 {
+        let p50 = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+        };
+        let budget = pacer.interval().map_or(f64::NAN, |i| {
+            i as f64 / 20_000.0 * engine::pacing::WORK_BUDGET
+        });
+        println!(
+            "x2 work per generated frame (p50): flow {:.2} ms, two renders {:.2} ms, flip {:.2} ms; budget {budget:.2} ms",
+            p50(&mut flow_ms),
+            p50(&mut render_ms),
+            p50(&mut flip_ms),
         );
     }
     Ok(())

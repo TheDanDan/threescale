@@ -19,8 +19,22 @@ pub struct Flow {
     matcher: Kernel,
     median: Kernel,
     warp: Kernel,
-    /// Intermediate planes and fields for the last frame size, reused while it holds.
+    /// The flow is computed on the frame shrunk by this factor (1 = full size).
+    divisor: u32,
+    /// Intermediate planes and fields for the last flow size, reused while it holds.
     scratch: Option<((u32, u32), Scratch)>,
+}
+
+/// The largest supported [`Flow::set_divisor`].
+pub const MAX_DIVISOR: u32 = 4;
+
+/// A divisor that keeps the flow at or under about 960x540, the size the matcher was
+/// tuned and measured at, up to [`MAX_DIVISOR`].
+pub fn auto_divisor(size: (u32, u32)) -> u32 {
+    size.0
+        .div_ceil(960)
+        .max(size.1.div_ceil(540))
+        .clamp(1, MAX_DIVISOR)
 }
 
 struct Scratch {
@@ -34,6 +48,8 @@ struct Scratch {
 
 pub struct GpuFlow {
     adapter: AdapterChoice,
+    divisor: u32,
+    name: String,
     state: Option<(Gpu, Flow)>,
 }
 
@@ -47,8 +63,19 @@ struct Level {
 
 impl GpuFlow {
     pub fn new(adapter: AdapterChoice) -> Self {
+        Self::with_divisor(adapter, 1)
+    }
+
+    /// Computes the flow on frames shrunk by `divisor` (see [`Flow::set_divisor`]).
+    pub fn with_divisor(adapter: AdapterChoice, divisor: u32) -> Self {
+        let name = match divisor {
+            1 => "flow-gpu".to_string(),
+            d => format!("flow-gpu-d{d}"),
+        };
         Self {
             adapter,
+            divisor,
+            name,
             state: None,
         }
     }
@@ -56,7 +83,7 @@ impl GpuFlow {
 
 impl Interpolator for GpuFlow {
     fn name(&self) -> &str {
-        "flow-gpu"
+        &self.name
     }
 
     fn interpolate(&mut self, previous: &RgbaImage, next: &RgbaImage, t: f32) -> Result<RgbaImage> {
@@ -68,7 +95,8 @@ impl Interpolator for GpuFlow {
         }
         if self.state.is_none() {
             let gpu = Gpu::new(self.adapter)?;
-            let flow = Flow::new(&gpu)?;
+            let mut flow = Flow::new(&gpu)?;
+            flow.set_divisor(self.divisor)?;
             self.state = Some((gpu, flow));
         }
         let (gpu, flow) = self.state.as_mut().unwrap();
@@ -124,8 +152,25 @@ impl Flow {
             matcher: gpu.kernel(shaders::FLOW_MATCH)?,
             median: gpu.kernel(shaders::FLOW_MEDIAN)?,
             warp: gpu.kernel(shaders::FLOW_WARP)?,
+            divisor: 1,
             scratch: None,
         })
+    }
+
+    /// Computes the flow on the frames shrunk by `divisor` in each direction, 1 to
+    /// [`MAX_DIVISOR`]: each flow pixel is the mean of a divisor x divisor box. The warp
+    /// still runs on the full frames. 2 does about a quarter of the matching work.
+    pub fn set_divisor(&mut self, divisor: u32) -> Result<()> {
+        ensure!(
+            (1..=MAX_DIVISOR).contains(&divisor),
+            "flow divisor must be 1 to {MAX_DIVISOR}, got {divisor}"
+        );
+        self.divisor = divisor;
+        Ok(())
+    }
+
+    pub fn divisor(&self) -> u32 {
+        self.divisor
     }
 
     /// Writes the frame at time `t` in [0, 1] between `previous` and `next` (packed RGBA8,
@@ -149,11 +194,12 @@ impl Flow {
                 buffer.size
             );
         }
-        let levels = levels(size.0, size.1);
+        let flow_size = (size.0.div_ceil(self.divisor), size.1.div_ceil(self.divisor));
+        let levels = levels(flow_size.0, flow_size.1);
         if self
             .scratch
             .as_ref()
-            .is_none_or(|(cached, _)| *cached != size)
+            .is_none_or(|(cached, _)| *cached != flow_size)
         {
             let plane = |l: &Level| gpu.buffer(u64::from(l.width * l.height) * 4);
             let field = |l: &Level| gpu.buffer(u64::from(l.cols * l.rows) * 8);
@@ -165,12 +211,12 @@ impl Flow {
                 forward_final: field(&levels[0])?,
                 backward_final: field(&levels[0])?,
             };
-            self.scratch = Some((size, scratch));
+            self.scratch = Some((flow_size, scratch));
         }
         let scratch = &self.scratch.as_ref().unwrap().1;
         let finest = levels[0];
 
-        let size = [finest.width, finest.height];
+        let luma_constants = vec![finest.width, finest.height, size.0, size.1, self.divisor];
         let mut steps: Vec<Step> = Vec::new();
         let mut push = |kernel, constants, inputs, buffers, groups| {
             steps.push(Step {
@@ -184,14 +230,14 @@ impl Flow {
 
         push(
             &self.luma,
-            size.to_vec(),
+            luma_constants.clone(),
             vec![],
             vec![&scratch.a[0], previous],
             groups(finest.width, finest.height),
         );
         push(
             &self.luma,
-            size.to_vec(),
+            luma_constants.clone(),
             vec![],
             vec![&scratch.b[0], next],
             groups(finest.width, finest.height),
@@ -276,11 +322,12 @@ impl Flow {
         push(
             &self.warp,
             vec![
-                finest.width,
-                finest.height,
+                size.0,
+                size.1,
                 finest.cols,
                 finest.rows,
                 t.to_bits(),
+                (self.divisor as f32).to_bits(),
             ],
             vec![],
             vec![
@@ -290,7 +337,7 @@ impl Flow {
                 previous,
                 next,
             ],
-            groups(finest.width, finest.height),
+            groups(size.0, size.1),
         );
 
         let dispatches: Vec<Dispatch> = steps
@@ -340,6 +387,17 @@ mod tests {
             .interpolate(&empty, &empty, 0.5)
             .unwrap();
         assert_eq!((out.width, out.height, out.pixels.len()), (0, 5, 0));
+    }
+
+    #[test]
+    fn auto_divisor_keeps_the_flow_near_960x540() {
+        assert_eq!(auto_divisor((960, 540)), 1);
+        assert_eq!(auto_divisor((1280, 720)), 2);
+        assert_eq!(auto_divisor((1920, 1080)), 2);
+        assert_eq!(auto_divisor((2560, 1080)), 3);
+        assert_eq!(auto_divisor((3840, 2160)), 4);
+        assert_eq!(auto_divisor((7680, 4320)), MAX_DIVISOR);
+        assert_eq!(auto_divisor((0, 0)), 1);
     }
 
     #[test]
@@ -424,5 +482,46 @@ mod tests {
                 "{w}x{h} shift ({dx}, {dy}) t={t}: GPU vs CPU {agreement:.2} dB"
             );
         }
+    }
+
+    #[test]
+    fn a_shrunk_flow_still_finds_the_motion() {
+        use crate::framegen::LinearBlend;
+        // Ground truth for the midpoint is the texture shifted half way.
+        for (w, h, dx, dy) in [(192u32, 128u32, 8.0f32, -4.0f32), (101, 67, 6.0, 3.0)] {
+            let (a, b) = (shifted(w, h, 0.0, 0.0), shifted(w, h, dx, dy));
+            let truth = shifted(w, h, dx / 2.0, dy / 2.0);
+            let blend = psnr(&truth, &LinearBlend.interpolate(&a, &b, 0.5).unwrap()).unwrap();
+            let full = psnr(
+                &truth,
+                &GpuFlow::new(AdapterChoice::Warp)
+                    .interpolate(&a, &b, 0.5)
+                    .unwrap(),
+            )
+            .unwrap();
+            for divisor in 2..=MAX_DIVISOR {
+                let out = GpuFlow::with_divisor(AdapterChoice::Warp, divisor)
+                    .interpolate(&a, &b, 0.5)
+                    .unwrap();
+                let shrunk = psnr(&truth, &out).unwrap();
+                println!(
+                    "{w}x{h} shift ({dx}, {dy}): blend {blend:.2} dB, full {full:.2} dB, divisor {divisor} {shrunk:.2} dB"
+                );
+                assert!(
+                    shrunk > blend + 3.0 && shrunk > full - 4.0,
+                    "{w}x{h} divisor {divisor}: {shrunk:.2} dB vs blend {blend:.2}, full {full:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn divisors_outside_the_supported_range_are_refused() {
+        let gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+        let mut flow = Flow::new(&gpu).unwrap();
+        assert!(flow.set_divisor(0).is_err());
+        assert!(flow.set_divisor(MAX_DIVISOR + 1).is_err());
+        flow.set_divisor(2).unwrap();
+        assert_eq!(flow.divisor(), 2);
     }
 }

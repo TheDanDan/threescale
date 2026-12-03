@@ -32,7 +32,7 @@ jobs:
       - name: Bench runs on the synthetic corpus
         run: |
           cargo run --release -p fgbench -- synth corpus
-          cargo run --release -p fgbench -- run corpus --runs 1 --only repeat,blend,flow-cpu,flow-gpu
+          cargo run --release -p fgbench -- run corpus --runs 1 --only repeat,blend,flow-cpu,flow-gpu,flow-gpu-d2
       - name: App starts and exits cleanly on WARP
         run: cargo run -p threescale -- --warp
       - name: Upload golden diffs on failure

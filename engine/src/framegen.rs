@@ -68,9 +68,12 @@ pub fn backends() -> Vec<Box<dyn Interpolator>> {
         Box::new(flow::BlockFlow),
     ];
     #[cfg(windows)]
-    all.push(Box::new(gpu_flow::GpuFlow::new(
-        crate::gpu::AdapterChoice::Any,
-    )));
+    for divisor in [1, 2] {
+        all.push(Box::new(gpu_flow::GpuFlow::with_divisor(
+            crate::gpu::AdapterChoice::Any,
+            divisor,
+        )));
+    }
     all
 }
 
