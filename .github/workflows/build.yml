@@ -18,6 +18,15 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: GPU tests stay stable when many run at once
+        shell: pwsh
+        run: |
+          # A test binary crashed with an access violation on a 12-thread desktop when the
+          # scaler tests ran in parallel. Run them with many threads, repeatedly.
+          for ($i = 1; $i -le 8; $i++) {
+            cargo test --release -p engine --lib -- --test-threads=16 scale:: framegen::gpu_flow:: gpu::
+            if ($LASTEXITCODE -ne 0) { Write-Error "run $i failed with $LASTEXITCODE"; exit 1 }
+          }
       - name: Bench runs on the synthetic corpus
         run: |
           cargo run --release -p fgbench -- synth corpus
