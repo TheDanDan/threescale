@@ -236,14 +236,16 @@ impl Flow {
                 c.clone(),
                 vec![],
                 vec![&scratch.a[i], &scratch.b[i], prior_f, &scratch.forward[i]],
-                groups(l.cols, l.rows),
+                // One thread group per block.
+                [l.cols, l.rows, 1],
             );
             push(
                 &self.matcher,
                 c,
                 vec![],
                 vec![&scratch.b[i], &scratch.a[i], prior_b, &scratch.backward[i]],
-                groups(l.cols, l.rows),
+                // One thread group per block.
+                [l.cols, l.rows, 1],
             );
         }
         let c = vec![finest.width, finest.height, finest.cols, finest.rows];
