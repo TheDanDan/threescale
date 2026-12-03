@@ -29,16 +29,6 @@ jobs:
             }
           }
           if ($failed.Count -gt 0) { Write-Error ("stress failures: " + ($failed -join ", ")); exit 1 }
-      - name: Unit tests on 16 threads, repeated (temporary check of the WARP fix)
-        shell: pwsh
-        run: |
-          $crashes = 0
-          for ($i = 1; $i -le 12; $i++) {
-            cargo test -q --release -p engine --lib -- --test-threads=16 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) { $crashes++ }
-          }
-          Write-Output "unit-test crashes: $crashes/12"
-          if ($crashes -gt 0) { exit 1 }
       - name: Bench runs on the synthetic corpus
         run: |
           cargo run --release -p fgbench -- synth corpus
