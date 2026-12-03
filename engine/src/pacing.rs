@@ -125,6 +125,24 @@ impl Pacer {
         });
     }
 
+    /// Whether a known rate and a measured cost exist and the cost does not fit, so
+    /// [`Pacer::should_generate`] is refusing for cost alone.
+    pub fn work_over_budget(&self) -> bool {
+        self.interval
+            .is_some_and(|interval| !self.work_fits(interval))
+    }
+
+    /// Forgets the measured work cost, for example after the work itself changed.
+    pub fn forget_work(&mut self) {
+        self.work = None;
+        self.over_budget = 0;
+    }
+
+    /// How long generating and rendering one frame may take, in ticks, once the rate is known.
+    pub fn work_budget(&self) -> Option<f64> {
+        self.interval.map(|interval| interval / 2.0 * WORK_BUDGET)
+    }
+
     /// The smoothed source interval, once known.
     pub fn interval(&self) -> Option<i64> {
         self.interval.map(|i| i.round() as i64)
