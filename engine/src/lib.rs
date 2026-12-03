@@ -3,6 +3,7 @@
 
 #[cfg(windows)]
 pub mod capture;
+pub mod flow_scale;
 pub mod framegen;
 #[cfg(windows)]
 pub mod gpu;

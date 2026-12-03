@@ -125,6 +125,17 @@ impl Pacer {
         });
     }
 
+    /// Forgets the measured work cost, for example after the work itself changed.
+    pub fn forget_work(&mut self) {
+        self.work = None;
+        self.over_budget = 0;
+    }
+
+    /// How long generating and rendering one frame may take, in ticks, once the rate is known.
+    pub fn work_budget(&self) -> Option<f64> {
+        self.interval.map(|interval| interval / 2.0 * WORK_BUDGET)
+    }
+
     /// The smoothed source interval, once known.
     pub fn interval(&self) -> Option<i64> {
         self.interval.map(|i| i.round() as i64)

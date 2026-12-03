@@ -114,6 +114,7 @@ fn pick_window(title: &str) -> anyhow::Result<(windows::Win32::Foundation::HWND,
 fn scale(args: &[String]) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
     use engine::capture::WindowCapture;
+    use engine::flow_scale::{FlowScale, Step};
     use engine::framegen::gpu_flow::{Flow, MAX_DIVISOR, auto_divisor};
     use engine::gpu::{AdapterChoice, Gpu};
     use engine::overlay::{Overlay, now_100ns, pump_messages, refresh_period};
@@ -127,6 +128,7 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
     let mut framegen = 1u32;
     // None: pick from the frame size.
     let mut flow_divisor: Option<u32> = None;
+    let mut flow_changes = 0usize;
     let mut scaler = engine::scale::Scaler::Fsr {
         sharpness: engine::scale::Scaler::DEFAULT_FSR_SHARPNESS,
     };
@@ -184,6 +186,7 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
     let mut newest = 0usize;
     let mut have_previous = false;
     let mut pacer = Pacer::default();
+    let mut flow_scale = FlowScale::new(1, MAX_DIVISOR, flow_divisor.is_none());
     let started = Instant::now();
     let mut latencies_ms = Vec::new();
     let mut presents = Vec::new();
@@ -215,14 +218,20 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             have_previous = false;
             pacer.reset();
             if framegen == 2 {
-                let divisor = flow_divisor.unwrap_or_else(|| auto_divisor(size));
+                flow_scale.restart(flow_divisor.unwrap_or_else(|| auto_divisor(size)));
+                let divisor = flow_scale.divisor();
                 flow.set_divisor(divisor)?;
                 println!(
-                    "{}x{} source: optical flow at {}x{} (1/{divisor})",
+                    "{}x{} source: optical flow starts at {}x{} (1/{divisor}){}",
                     size.0,
                     size.1,
                     size.0.div_ceil(divisor),
-                    size.1.div_ceil(divisor)
+                    size.1.div_ceil(divisor),
+                    if flow_divisor.is_some() {
+                        ", fixed"
+                    } else {
+                        ", adapts to the measured cost"
+                    }
                 );
             }
         }
@@ -256,7 +265,26 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             }
             overlay.render(&mut gpu, &buffers[newest], size, scaler)?;
             let done = now_100ns();
-            pacer.on_work(done - work_started);
+            let work = done - work_started;
+            let budget = pacer.work_budget().unwrap_or(f64::INFINITY);
+            match flow_scale.on_work(work as f64, budget) {
+                Step::Ignore => {}
+                Step::Keep => pacer.on_work(work),
+                Step::Change(divisor) => {
+                    flow.set_divisor(divisor)?;
+                    pacer.forget_work();
+                    flow_changes += 1;
+                    // Keep the stage timings for the scale in use.
+                    flow_ms.clear();
+                    render_ms.clear();
+                    flip_ms.clear();
+                    println!(
+                        "generating took {:.2} ms against a {:.2} ms budget: optical flow now at 1/{divisor}",
+                        work as f64 / 10_000.0,
+                        budget / 10_000.0
+                    );
+                }
+            }
             flow_ms.push((flowed - work_started) as f64 / 10_000.0);
             render_ms.push(((rendered - flowed) + (done - flipped)) as f64 / 10_000.0);
             flip_ms.push((flipped - rendered) as f64 / 10_000.0);
@@ -302,7 +330,8 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             i as f64 / 20_000.0 * engine::pacing::WORK_BUDGET
         });
         println!(
-            "x2 work per generated frame (p50): flow {:.2} ms, two renders {:.2} ms, flip {:.2} ms; budget {budget:.2} ms",
+            "x2 work per generated frame at 1/{} flow (p50): flow {:.2} ms, two renders {:.2} ms, flip {:.2} ms; budget {budget:.2} ms; {flow_changes} flow scale changes",
+            flow_scale.divisor(),
             p50(&mut flow_ms),
             p50(&mut render_ms),
             p50(&mut flip_ms),
