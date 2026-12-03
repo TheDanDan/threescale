@@ -14,6 +14,8 @@ const GROW_AFTER: u32 = 60;
 /// then (the source rate dropped), or after this many generated frames.
 const RETRY_BUDGET_FACTOR: f64 = 1.25;
 const RETRY_AFTER: u64 = 600;
+/// Divisors above this are not tracked (the flow is at most 16 times smaller).
+const LARGEST_DIVISOR: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -39,7 +41,7 @@ pub struct FlowScale {
 impl FlowScale {
     /// Starts at `divisor`, between 1 and `max`. A fixed scale never changes.
     pub fn new(divisor: u32, max: u32, adaptive: bool) -> Self {
-        let max = max.max(1);
+        let max = max.clamp(1, LARGEST_DIVISOR);
         Self {
             divisor: divisor.clamp(1, max),
             max,
@@ -77,20 +79,34 @@ impl FlowScale {
             }
             return Step::Keep;
         }
+        let roomy = work < budget * GROW_BELOW; // false for NaN
+        if !roomy {
+            self.under = 0;
+            return Step::Keep;
+        }
+        // Counted even while the larger flow is still marked too slow, so that it is tried
+        // as soon as the retry window ends.
+        self.under = self.under.saturating_add(1);
         let smaller = self.divisor - 1;
         let may_grow = smaller >= 1
             && self.too_slow[smaller as usize].is_none_or(|(then, at)| {
                 budget > then * RETRY_BUDGET_FACTOR || self.generated - at >= RETRY_AFTER
             });
-        if may_grow && work < budget * GROW_BELOW {
-            self.under += 1;
-            if self.under >= GROW_AFTER {
-                return self.change(smaller);
-            }
-        } else {
-            self.under = 0;
+        if may_grow && self.under >= GROW_AFTER {
+            return self.change(smaller);
         }
         Step::Keep
+    }
+
+    /// The pacer skipped a frame because its measured cost at this scale no longer fits
+    /// `budget` (the source rate rose). Shrinks the flow a step if it can, so generation
+    /// resumes at once instead of waiting for the pacer to measure again.
+    pub fn on_skipped_for_cost(&mut self, budget: f64) -> Step {
+        if !self.adaptive || self.divisor >= self.max {
+            return Step::Keep;
+        }
+        self.too_slow[self.divisor as usize] = Some((budget, self.generated));
+        self.change(self.divisor + 1)
     }
 
     fn change(&mut self, divisor: u32) -> Step {
@@ -185,6 +201,37 @@ mod tests {
     }
 
     #[test]
+    fn a_spike_is_undone_as_soon_as_the_retry_window_ends() {
+        let mut scale = FlowScale::new(1, 4, true);
+        scale.on_work(10_000.0, BUDGET);
+        assert_eq!(scale.on_work(500_000.0, BUDGET), Step::Change(2));
+        let held = (0..2 * RETRY_AFTER)
+            .position(|_| scale.on_work(10_000.0, BUDGET) == Step::Change(1))
+            .unwrap();
+        assert!(held as u64 <= RETRY_AFTER, "held at 1/2 for {held} frames");
+    }
+
+    #[test]
+    fn a_cost_the_pacer_rejects_shrinks_the_flow() {
+        let mut scale = FlowScale::new(2, 4, true);
+        assert_eq!(scale.on_skipped_for_cost(BUDGET), Step::Change(3));
+        assert_eq!(scale.on_work(1e9, BUDGET), Step::Ignore);
+        let mut fixed = FlowScale::new(2, 4, false);
+        assert_eq!(fixed.on_skipped_for_cost(BUDGET), Step::Keep);
+        let mut at_max = FlowScale::new(4, 4, true);
+        assert_eq!(at_max.on_skipped_for_cost(BUDGET), Step::Keep);
+    }
+
+    #[test]
+    fn any_largest_divisor_is_accepted() {
+        let mut scale = FlowScale::new(u32::MAX, u32::MAX, true);
+        assert_eq!(scale.divisor(), LARGEST_DIVISOR);
+        scale.on_work(f64::NAN, f64::NAN);
+        scale.on_work(f64::INFINITY, 0.0);
+        assert_eq!(FlowScale::new(0, 0, true).divisor(), 1);
+    }
+
+    #[test]
     fn a_fixed_scale_never_changes_and_the_largest_divisor_stays() {
         let mut fixed = FlowScale::new(2, 4, false);
         assert!((0..100).all(|_| matches!(fixed.on_work(1e9, BUDGET), Step::Ignore | Step::Keep)));
@@ -193,5 +240,56 @@ mod tests {
         at_max.on_work(0.0, BUDGET);
         assert_eq!(at_max.on_work(1e9, BUDGET), Step::Keep);
         assert_eq!(at_max.divisor(), 4);
+    }
+
+    /// The app's x2 loop with a cost model: pacer and controller together.
+    fn simulate(
+        intervals: &[i64],
+        cost: impl Fn(u32) -> f64,
+        scale: &mut FlowScale,
+    ) -> (u32, usize) {
+        use crate::pacing::Pacer;
+        let mut pacer = Pacer::default();
+        let (mut time, mut gap, mut longest) = (0i64, 0usize, 0usize);
+        for &interval in intervals {
+            time += interval;
+            pacer.on_capture(time);
+            if pacer.work_over_budget() {
+                let budget = pacer.work_budget().unwrap();
+                if let Step::Change(_) = scale.on_skipped_for_cost(budget) {
+                    pacer.forget_work();
+                }
+            }
+            if pacer.should_generate(0) {
+                gap = 0;
+                let work = cost(scale.divisor());
+                let budget = pacer.work_budget().unwrap_or(f64::INFINITY);
+                match scale.on_work(work, budget) {
+                    Step::Ignore => {}
+                    Step::Keep => pacer.on_work(work as i64),
+                    Step::Change(_) => pacer.forget_work(),
+                }
+            } else if pacer.interval().is_some() {
+                gap += 1;
+                longest = longest.max(gap);
+            }
+        }
+        (scale.divisor(), longest)
+    }
+
+    #[test]
+    fn a_faster_source_shrinks_the_flow_without_stopping_x2() {
+        // 30 fps settles at 1/2 (7.0 ms of 12.5); at 60 fps (6.25 ms) only 1/3 fits.
+        let cost = |d: u32| 200_000.0 / f64::from(d * d) + 20_000.0;
+        let slow = vec![333_333i64; 600];
+        let (settled, _) = simulate(&slow, cost, &mut FlowScale::new(1, 4, true));
+        assert_eq!(settled, 2);
+        // One continuous run: the pacer still holds the 1/2 cost when the rate doubles.
+        let mut both = slow.clone();
+        both.extend(vec![166_667i64; 1200]);
+        let (settled, longest) = simulate(&both, cost, &mut FlowScale::new(1, 4, true));
+        assert_eq!(settled, 3);
+        // Only the pacer's rate relearning (a few anomalous gaps) may pause it.
+        assert!(longest <= 10, "x2 stopped for {longest} source frames");
     }
 }

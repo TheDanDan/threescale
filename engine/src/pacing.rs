@@ -125,6 +125,13 @@ impl Pacer {
         });
     }
 
+    /// Whether a known rate and a measured cost exist and the cost does not fit, so
+    /// [`Pacer::should_generate`] is refusing for cost alone.
+    pub fn work_over_budget(&self) -> bool {
+        self.interval
+            .is_some_and(|interval| !self.work_fits(interval))
+    }
+
     /// Forgets the measured work cost, for example after the work itself changed.
     pub fn forget_work(&mut self) {
         self.work = None;

@@ -22,3 +22,13 @@ The controller is tested against a cost model taken from the RX 6600 numbers (fl
 - fixed mode;
 - staying put at the largest divisor;
 - warm-up handling.
+
+## Interrogate (3 adversaries: A and B on Sonnet, C on Opus)
+
+| # | Finding | Found by | Verified | Fix |
+|---|---|---|---|---|
+| 1 | After a resize the pacer kept the old size's over-budget cost, so x2 stayed off for about 120 source frames at the new size. | A, B, C | Yes (host ports of the loop: 115–125 frames) | The size change calls `pacer.forget_work()` next to `flow_scale.restart()`. |
+| 2 | When the source sped up and the budget shrank, the pacer refused for cost, so the controller got no samples and x2 stopped for 120 frames. | C | Yes (30→60 fps: 120 frames off) | Added `Pacer::work_over_budget` and `FlowScale::on_skipped_for_cost`. The loop now shrinks the flow as soon as the pacer rejects the cost. Test `a_faster_source_shrinks_the_flow_without_stopping_x2` simulates pacer plus controller. It fails with 119 frames off without the hook and passes with it. |
+| 3 | The printed stage timings included the frame that triggered a change, the warm-up frames, and samples from before a resize. | A, B, C | Yes | Timings are recorded only on `Step::Keep`, and cleared on every change and resize. |
+| 4 | After one spike, it stayed at the smaller flow for 659 frames, longer than the 600-frame retry window. The room counter only started once the window ended. | C | Yes | The room counter runs during the window, so the larger flow is tried as soon as the window ends. Test `a_spike_is_undone_as_soon_as_the_retry_window_ends`. |
+| 5 | `FlowScale::new(_, u32::MAX, _)` tried to allocate about 100 GB and aborted. | A, C | Yes | `max` is clamped to 16. Test `any_largest_divisor_is_accepted`. |

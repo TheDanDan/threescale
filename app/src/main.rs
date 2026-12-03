@@ -219,6 +219,11 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             pacer.reset();
             if framegen == 2 {
                 flow_scale.restart(flow_divisor.unwrap_or_else(|| auto_divisor(size)));
+                // The cost measured at the old size and scale says nothing about the new one.
+                pacer.forget_work();
+                flow_ms.clear();
+                render_ms.clear();
+                flip_ms.clear();
                 let divisor = flow_scale.divisor();
                 flow.set_divisor(divisor)?;
                 println!(
@@ -239,6 +244,22 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
         newest ^= 1;
         gpu.upload_into(&buffers[newest], &frame.image.pixels)?;
         pacer.on_capture(frame.system_time);
+        if framegen == 2
+            && have_previous
+            && pacer.work_over_budget()
+            && let Step::Change(divisor) =
+                flow_scale.on_skipped_for_cost(pacer.work_budget().unwrap_or(f64::INFINITY))
+        {
+            // The source sped up and the measured cost no longer fits: shrink the flow now
+            // rather than stop generating until the pacer measures again.
+            flow.set_divisor(divisor)?;
+            pacer.forget_work();
+            flow_changes += 1;
+            flow_ms.clear();
+            render_ms.clear();
+            flip_ms.clear();
+            println!("the work no longer fits the budget: optical flow now at 1/{divisor}");
+        }
 
         let presented = if framegen == 2 && have_previous && pacer.should_generate(refresh) {
             // Generate and show the midpoint now, render the real frame ahead, then show it
@@ -269,12 +290,18 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             let budget = pacer.work_budget().unwrap_or(f64::INFINITY);
             match flow_scale.on_work(work as f64, budget) {
                 Step::Ignore => {}
-                Step::Keep => pacer.on_work(work),
+                Step::Keep => {
+                    pacer.on_work(work);
+                    // Only steady frames at the scale in use: not warm-ups, not the frame
+                    // that made the scale change.
+                    flow_ms.push((flowed - work_started) as f64 / 10_000.0);
+                    render_ms.push(((rendered - flowed) + (done - flipped)) as f64 / 10_000.0);
+                    flip_ms.push((flipped - rendered) as f64 / 10_000.0);
+                }
                 Step::Change(divisor) => {
                     flow.set_divisor(divisor)?;
                     pacer.forget_work();
                     flow_changes += 1;
-                    // Keep the stage timings for the scale in use.
                     flow_ms.clear();
                     render_ms.clear();
                     flip_ms.clear();
@@ -285,9 +312,6 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
                     );
                 }
             }
-            flow_ms.push((flowed - work_started) as f64 / 10_000.0);
-            render_ms.push(((rendered - flowed) + (done - flipped)) as f64 / 10_000.0);
-            flip_ms.push((flipped - rendered) as f64 / 10_000.0);
             presents.push(at);
             generated_count += 1;
             wait_until(pacer.real_frame_at(at), now_100ns);
