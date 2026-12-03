@@ -1,7 +1,7 @@
-//! Concurrency stress for the GPU layer. A test binary crashed with an access violation
-//! when several GPU tests ran at once; each scenario here runs on many threads at the same
-//! time, each thread with its own `Gpu`, to find which operations are not safe together.
-//! Ignored by default: CI runs them with `--ignored`.
+//! Concurrency stress for the GPU layer: each scenario runs on many threads at once, each
+//! thread with its own `Gpu`. These found a crash inside WARP's shader JIT when several
+//! threads made the first dispatch of a pipeline together; `Gpu` now serializes WARP
+//! submissions, and these guard that. Ignored by default: CI runs them with `--ignored`.
 #![cfg(windows)]
 
 use engine::framegen::gpu_flow::Flow;
