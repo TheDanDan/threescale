@@ -21,3 +21,18 @@ Follow-up to the first test on real hardware (RX 6600, 2560x1080 at 100 Hz).
 ## Out of scope
 
 - Live x2 frame generation still doesn't fit its budget on real hardware (it generated 9 of 1012 frames). Next PR: GPU timers per stage and computing the flow at a reduced resolution.
+
+## Interrogate (3 adversaries: A and B on Sonnet, C on Opus)
+
+| # | Finding | Found by | Verified | Fix |
+|---|---|---|---|---|
+| 1 | In `displayed_frame_times`, a sample with a time earlier than the one before it stayed in place as the baseline for the next gap. One bad sample in ten produced 48–84 fps with a 25–50 ms p95, even though the display was running steadily at 60 or 100 Hz. | A, B, C (all three) | Yes. Each adversary ran a host repro. | A sample whose count or time does not move forward is dropped, and the next gap is measured from the last good sample. A jump of more than 1000 presents rebases without counting. Test: `a_sample_that_goes_back_in_time_is_dropped`, which also covers a count going backwards and u32 wraparound. |
+
+Checked and found no problem:
+- The WARP lock covers every `ExecuteCommandLists` call and is not nested. It is skipped on hardware and survives poisoning.
+- Latency can't be negative, because both ends of the measurement come from `now_100ns`.
+- The CI stress step runs all six scenarios and fails the build on any failure.
+
+Not proven, so not acted on:
+- Frames queued in the capture pool would understate latency.
+- `Present` on the WARP queue runs outside the lock.

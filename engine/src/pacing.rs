@@ -182,21 +182,28 @@ pub fn frame_times(presents: &[i64]) -> Option<FrameTimes> {
 
 /// Frame times as the display showed them, from (present count, vblank time) samples
 /// such as DXGI frame statistics. Several presents between two samples share the gap
-/// evenly. Samples that do not move forward are ignored.
+/// evenly. A sample whose count or time does not move forward from the last good sample
+/// is dropped, and the next gap is measured from that last good sample.
 pub fn displayed_frame_times(samples: &[(u32, i64)]) -> Option<FrameTimes> {
     let mut gaps = Vec::new();
     let mut shown = 0u64;
     let mut span = 0i64;
-    for pair in samples.windows(2) {
-        let ((c0, t0), (c1, t1)) = (pair[0], pair[1]);
+    let &(mut c0, mut t0) = samples.first()?;
+    for &(c1, t1) in &samples[1..] {
         let presents = c1.wrapping_sub(c0);
-        if presents == 0 || presents > 1000 || t1 <= t0 {
+        if presents == 0 || presents > u32::MAX / 2 || t1 <= t0 {
+            // Not forward from the last good sample (a repeat, or a count or time that went
+            // backwards): drop it and keep measuring from the last good one.
             continue;
         }
-        let gap_ms = (t1 - t0) as f64 * 1000.0 / TICKS_PER_SECOND as f64 / f64::from(presents);
-        gaps.extend(std::iter::repeat_n(gap_ms, presents as usize));
-        shown += u64::from(presents);
-        span += t1 - t0;
+        if presents <= 1000 {
+            let gap_ms = (t1 - t0) as f64 * 1000.0 / TICKS_PER_SECOND as f64 / f64::from(presents);
+            gaps.extend(std::iter::repeat_n(gap_ms, presents as usize));
+            shown += u64::from(presents);
+            span += t1 - t0;
+        }
+        // A jump of more than 1000 presents is a reset, not frames; start again from here.
+        (c0, t0) = (c1, t1);
     }
     if gaps.is_empty() {
         return None;
@@ -396,6 +403,34 @@ mod tests {
         assert!((stats.p50_ms - 16.6667).abs() < 0.01, "{stats:?}");
         assert!((stats.fps - 60.0).abs() < 0.01, "{stats:?}");
         assert_eq!(displayed_frame_times(&[(5, 10)]), None);
+    }
+
+    #[test]
+    fn a_sample_that_goes_back_in_time_is_dropped() {
+        // 100 Hz, one present per vblank; present 3 reports a time before present 2's.
+        let samples = [
+            (1, 0),
+            (2, 100_000),
+            (3, 50_000),
+            (4, 300_000),
+            (5, 400_000),
+        ];
+        let stats = displayed_frame_times(&samples).unwrap();
+        assert!((stats.fps - 100.0).abs() < 0.01, "{stats:?}");
+        assert!((stats.p99_ms - 10.0).abs() < 0.01, "{stats:?}");
+        // A count that goes backwards is dropped the same way.
+        let samples = [(1, 0), (2, 100_000), (1, 150_000), (3, 200_000)];
+        let stats = displayed_frame_times(&samples).unwrap();
+        assert!((stats.fps - 100.0).abs() < 0.01, "{stats:?}");
+        // Counts wrap around u32.
+        let samples = [
+            (u32::MAX - 1, 0),
+            (u32::MAX, 100_000),
+            (0, 200_000),
+            (1, 300_000),
+        ];
+        let stats = displayed_frame_times(&samples).unwrap();
+        assert!((stats.fps - 100.0).abs() < 0.01, "{stats:?}");
     }
 
     #[test]
