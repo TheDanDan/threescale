@@ -27,21 +27,31 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed += "$name ($LASTEXITCODE)" }
           }
           if ($failed.Count -gt 0) { Write-Error ("stress failures: " + ($failed -join ", ")); exit 1 }
-      - name: Bisect the scaler unit-test crash (temporary)
+      - name: Capture a crash dump of the scaler unit-test crash (temporary)
         shell: pwsh
         continue-on-error: true
         run: |
-          cargo test --release -p engine --lib --no-run
-          $tests = "nearest_and_integer_replicate_pixels_exactly", "every_scaler_keeps_a_flat_colour_flat", "fsr_and_bilinear_reconstruct_a_2x_downscale", "bars_and_intermediate_reuse_match_an_exact_target", "one_to_one_leaves_the_image_unchanged"
-          $configs = @("none") + $tests
-          foreach ($skip in $configs) {
-            $crashes = 0
-            for ($i = 1; $i -le 12; $i++) {
-              if ($skip -eq "none") { cargo test -q --release -p engine --lib -- --test-threads=16 scale::gpu::tests 2>&1 | Out-Null }
-              else { cargo test -q --release -p engine --lib -- --test-threads=16 scale::gpu::tests --skip $skip 2>&1 | Out-Null }
-              if ($LASTEXITCODE -ne 0) { $crashes++ }
-            }
-            Write-Output "BISECT skip=$skip crashes=$crashes/12"
+          $dumps = "$env:RUNNER_TEMP\dumps"
+          New-Item -ItemType Directory -Force $dumps | Out-Null
+          $key = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+          New-Item -Force $key | Out-Null
+          Set-ItemProperty $key DumpFolder $dumps
+          Set-ItemProperty $key DumpType 2
+          Set-ItemProperty $key DumpCount 3
+          $json = cargo test --release -p engine --lib --no-run --message-format=json | ConvertFrom-Json -ErrorAction SilentlyContinue
+          $exe = ($json | Where-Object { $_.executable -and $_.target.name -eq "engine" } | Select-Object -First 1).executable
+          Write-Output "test binary: $exe"
+          for ($i = 1; $i -le 25; $i++) {
+            & $exe --test-threads=16 scale::gpu::tests 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Output ("CRASH run {0} exit 0x{1:X8}" -f $i, $LASTEXITCODE); Start-Sleep 5; break }
+          }
+          Get-ChildItem $dumps
+          $cdb = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe" -ErrorAction SilentlyContinue
+          Write-Output "cdb: $cdb"
+          $dump = Get-ChildItem $dumps -Filter *.dmp | Select-Object -First 1
+          if ($cdb -and $dump) {
+            $sym = "srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols;" + (Split-Path $exe)
+            & $cdb.FullName -z $dump.FullName -y $sym -c ".ecxr; kn 40; !analyze -v; ~*kn 25; q" | Select-Object -Last 400
           }
       - name: Bench runs on the synthetic corpus
         run: |
