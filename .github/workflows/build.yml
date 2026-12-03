@@ -17,7 +17,6 @@ jobs:
         run: Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe" | Select-Object -ExpandProperty FullName
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
       - name: Capture a crash dump of the scaler unit-test crash (temporary)
         shell: pwsh
         continue-on-error: true
@@ -44,6 +43,7 @@ jobs:
             $sym = "srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols;" + (Split-Path $exe)
             & $cdb.FullName -z $dump.FullName -y $sym -c ".ecxr; kn 40; !analyze -v; ~*kn 25; q" | Select-Object -Last 400
           }
+      - run: cargo test --workspace
       - name: GPU concurrency stress, one scenario at a time
         shell: pwsh
         run: |
