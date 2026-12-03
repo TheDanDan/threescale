@@ -21,14 +21,28 @@ jobs:
       - name: GPU concurrency stress, one scenario at a time
         shell: pwsh
         run: |
-          # A test binary crashed with an access violation when GPU tests ran in parallel.
-          # Each scenario runs on 12 threads at once; report every scenario, then fail if any did.
           $failed = @()
           foreach ($name in "devices_alone", "uploads_and_readbacks", "kernels_alone", "bilinear_scaling", "fsr_scaling", "flow_interpolation") {
             cargo test --release -p engine --test stress -- --ignored --exact $name
             if ($LASTEXITCODE -ne 0) { $failed += "$name ($LASTEXITCODE)" }
           }
           if ($failed.Count -gt 0) { Write-Error ("stress failures: " + ($failed -join ", ")); exit 1 }
+      - name: Bisect the scaler unit-test crash (temporary)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          cargo test --release -p engine --lib --no-run
+          $tests = "nearest_and_integer_replicate_pixels_exactly", "every_scaler_keeps_a_flat_colour_flat", "fsr_and_bilinear_reconstruct_a_2x_downscale", "bars_and_intermediate_reuse_match_an_exact_target", "one_to_one_leaves_the_image_unchanged"
+          $configs = @("none") + $tests
+          foreach ($skip in $configs) {
+            $crashes = 0
+            for ($i = 1; $i -le 12; $i++) {
+              if ($skip -eq "none") { cargo test -q --release -p engine --lib -- --test-threads=16 scale::gpu::tests 2>&1 | Out-Null }
+              else { cargo test -q --release -p engine --lib -- --test-threads=16 scale::gpu::tests --skip $skip 2>&1 | Out-Null }
+              if ($LASTEXITCODE -ne 0) { $crashes++ }
+            }
+            Write-Output "BISECT skip=$skip crashes=$crashes/12"
+          }
       - name: Bench runs on the synthetic corpus
         run: |
           cargo run --release -p fgbench -- synth corpus
