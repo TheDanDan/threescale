@@ -95,6 +95,8 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         };
         if let Some(notice) = capture.take_notice() {
             log(notice);
+            // The cost report is for the path in use at the end.
+            load_ms.clear();
         }
         let size = (frame.width, frame.height);
         if size.0 == 0 || size.1 == 0 {
@@ -132,7 +134,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         }
         let buffers = &frames.as_ref().unwrap().1;
         newest ^= 1;
-        frame.load_into(&mut gpu, &buffers[newest])?;
+        capture.load(&frame, &mut gpu, &buffers[newest])?;
         load_ms.push((now_100ns() - frame.arrived) as f64 / 10_000.0);
         pacer.on_capture(frame.system_time);
         if framegen == 2

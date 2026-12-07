@@ -99,9 +99,10 @@ When it falls back, it uses today's device choice (hardware, else WARP). `captur
 and why, and the run's first log lines print it, so a report shows "capture: on the GPU" or "capture: through the
 CPU (reason)".
 
-A sharing failure during a run, such as a shared texture that cannot be recreated after a resize, moves the
-capture to the CPU path for the rest of the run, and the log says so (see the review below). A GPU load that fails
-or times out is an error that ends the run.
+A failure during a run moves the capture to the CPU path for the rest of the run, and the log says so. That covers
+a shared texture that cannot be recreated after a resize, and a GPU load that fails or times out: that frame is read
+through D3D11 and uploaded instead (`WindowCapture::load`), so the run goes on. A load that times out first
+releases the D3D12 queue by signalling the shared fence from the CPU, so later submissions do not hang behind it.
 
 ### Measured cost
 
@@ -152,8 +153,38 @@ working around a driver that misbehaves.
 | 8 | Same-device and stale checks | Same device means the same `ID3D12Device` pointer. `to_image()` refuses a frame from a replaced texture. |
 | 9 | Media mode drains several frames per tick | Documented: each frame is loaded before the next `next_frame`; an ignored frame is never loaded. A ring of textures is left for later. |
 | 10 | A Rust swizzle test does not test the HLSL | A D3D12-only test runs `unpack_bgra` on a known pitched buffer with `pitch != w*4` and checks every pixel, alpha included. |
-| 11 | Window width is not controlled | The test sizes the client area with `AdjustWindowRect`, then resizes the window mid-test to check recreation and the monotonic fence, and checks stale and wrong-device refusals. |
+| 11 | Window width is not controlled | The test sizes the client area with `AdjustWindowRect`, then resizes the window mid-test to check recreation and the monotonic fence, and checks the stale-frame refusal. (A wrong-device test needs two adapters: D3D12 returns one device per adapter, so the check compares adapter LUIDs.) |
 | 12 | Failing on WARP contradicts the risk section | CI sets `THREESCALE_EXPECT_GPU_CAPTURE=1`; with it set, the test fails unless the GPU path is in use. Without it (a developer machine), a fallback is allowed. |
 | 13 | Multi-GPU laptops | Logged: the path line names the adapter. |
 | 14 | Unpack pass costs memory traffic | Accepted; it replaces a CPU pass and an upload. |
 | 15 | GUI has no escape hatch | `THREESCALE_CPU_CAPTURE=1` forces the CPU path for the GUI and the command line, instead of a `--cpu-capture` flag. |
+
+## Interrogate
+
+Three adversaries read the pushed change: A (Sonnet) on D3D11/D3D12 interop, B (Sonnet) on the API, loops, tests
+and CI, and C (Opus) as the skeptic on real hardware.
+
+| # | Who | Finding | Fix |
+|---|-----|---------|-----|
+| 1 | A, C | A load timeout leaves the queue waiting on the shared fence forever, so later submissions hang and the allocator is reset while in use | On timeout, signal the shared fence from the CPU to release the queue, then wait for the queue to drain before reporting |
+| 2 | C | An event that timed out was closed while still registered with a fence, so a reused handle could be signalled | Close the event only once it has fired, in the GPU load and in the capture's CPU wait |
+| 3 | C, B | The plan said a failed GPU load falls back to the CPU, but the loops ended the run | `WindowCapture::load` reads that frame through D3D11, uploads it, and moves the capture to the CPU path with a notice; both loops use it |
+| 4 | A | A list left open by a recording error was reset, which D3D12 forbids | `command_list` closes the list before resetting it |
+| 5 | B, C | D3D11 work on WARP ran outside the process-wide WARP turn | `copy_in` and `to_image` on WARP take `gpu::warp_turn()` |
+| 6 | C, B | The wrong-device check compares device pointers, which are the same for every `Gpu` on an adapter, and the plan promised a test for it | Compare adapter LUIDs; the plan says why there is no test |
+| 7 | A | The probe's 7-pixel width always had a 256-byte pitch | The probe copies 70x3 out of 80x4, a 512-byte pitch |
+| 8 | B | The resize step could take a frame from before the repaint | `frame_at_least` waits for a frame with all eight stripes at mid-height |
+| 9 | B | The CI cost step did not check which path each run used | It requires "on the GPU" for the default run and the CPU path for `THREESCALE_CPU_CAPTURE=1` |
+| 10 | B | After a mid-run fallback, the cost report mixed both paths | The loops clear the samples when the path changes |
+| 11 | B | `THREESCALE_EXPECT_GPU_CAPTURE=0` counted as set | Only `1` counts |
+| 12 | B | A panicking test leaked its window | The window is destroyed by a drop guard |
+
+Not changed:
+
+- **Ignored frames in media mode still pay for the D3D11 copy (B).** It costs one copy and a signal, and skipping it
+  would need the decision before the copy.
+- **The probe never tests a full-size texture (C).** A large texture that fails to share now falls back mid-run
+  (finding 3) instead of ending the run.
+- **An event per frame (C).** This is a small cost.
+- **Buffer state decay after an explicit transition (B).** Buffers always decay to COMMON when
+  `ExecuteCommandLists` completes; `record_and_wait` already relies on this.

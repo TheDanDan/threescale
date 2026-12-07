@@ -67,7 +67,8 @@ jobs:
             $code = $LASTEXITCODE
             $lines | Where-Object { $_ -match 'capture' } | ForEach-Object { Write-Host $_ }
             if ($code -ne 0) { Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue; Write-Error "scale exited with $code"; exit 1 }
-            if (($lines -join "`n") -notmatch 'capture to GPU') { Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue; Write-Error "no capture cost reported"; exit 1 }
+            $want = if ($cpu -eq "1") { 'capture to GPU: .*through the CPU \(THREESCALE_CPU_CAPTURE=1\)' } else { 'capture to GPU: .*on the GPU' }
+            if (($lines -join "`n") -notmatch $want) { Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue; Write-Error "expected a report matching $want"; exit 1 }
           }
           $env:THREESCALE_CPU_CAPTURE = $null
           Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue

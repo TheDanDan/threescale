@@ -98,6 +98,8 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         while let Some(frame) = capture.next_frame(Duration::ZERO)? {
             if let Some(notice) = capture.take_notice() {
                 log(notice);
+                // The cost report is for the path in use at the end.
+                load_ms.clear();
             }
             let size = (frame.width, frame.height);
             if size.0 == 0 || size.1 == 0 {
@@ -137,7 +139,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
             }
             let slot = timeline.claim();
             let buffers = frames.as_ref().unwrap();
-            frame.load_into(&mut gpu, &buffers.slots[slot])?;
+            capture.load(&frame, &mut gpu, &buffers.slots[slot])?;
             load_ms.push((now_100ns() - frame.arrived) as f64 / 10_000.0);
             if timeline.push(slot, admit).is_some() {
                 let period = clock.period().unwrap_or(0.0);

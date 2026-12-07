@@ -94,9 +94,12 @@ impl CapturedFrame {
         match &self.pixels {
             Pixels::Cpu(image) => gpu.upload_into(buffer, &image.pixels),
             Pixels::Gpu { bridge, sequence } => {
+                // D3D12 hands out one device per adapter, so the same adapter means the
+                // device the texture and fence were opened on.
                 ensure!(
-                    bridge.device12 == gpu.device,
-                    "the frame was captured for a different GPU device"
+                    (bridge.luid.LowPart, bridge.luid.HighPart)
+                        == (gpu.luid.LowPart, gpu.luid.HighPart),
+                    "the frame was captured for a GPU on another adapter"
                 );
                 let shared = bridge.current(*sequence)?;
                 gpu.load_bgra_texture(
@@ -116,6 +119,7 @@ impl CapturedFrame {
             Pixels::Cpu(image) => Ok(image.clone()),
             Pixels::Gpu { bridge, sequence } => {
                 let shared = bridge.current(*sequence)?;
+                let _turn = bridge.software.then(crate::gpu::warp_turn);
                 read_texture(
                     &bridge.device,
                     &bridge.context,
@@ -200,6 +204,26 @@ impl WindowCapture {
     /// Whether frames stay on the GPU.
     pub fn on_gpu(&self) -> bool {
         self.bridge.is_some()
+    }
+
+    /// Puts `frame` into `buffer` (see [`CapturedFrame::load_into`]). If a frame on the GPU
+    /// fails to load, it is read through the CPU instead and the capture stays on the CPU
+    /// path from then on, with a notice; the run goes on rather than ending.
+    pub fn load(&mut self, frame: &CapturedFrame, gpu: &mut Gpu, buffer: &Buffer) -> Result<()> {
+        match frame.load_into(gpu, buffer) {
+            Ok(()) => Ok(()),
+            Err(e) if frame.on_gpu() && self.bridge.is_some() => {
+                self.fall_back(format!("loading a frame on the GPU failed: {e:#}"));
+                gpu.upload_into(buffer, &frame.to_image()?.pixels)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn fall_back(&mut self, reason: String) {
+        self.path = cpu_path(Some(reason));
+        self.notice = Some(format!("capture now goes {}", self.path));
+        self.bridge = None;
     }
 
     /// Set once when the capture had to leave the GPU path during the run, and says why.
@@ -307,10 +331,7 @@ impl WindowCapture {
                 Err(e) => {
                     // Sharing stopped working (say, a new texture after a resize could not be
                     // shared): carry on through the CPU with the same device.
-                    self.path =
-                        cpu_path(Some(format!("the GPU copy failed during the run: {e:#}")));
-                    self.notice = Some(format!("capture now goes {}", self.path));
-                    self.bridge = None;
+                    self.fall_back(format!("the GPU copy failed during the run: {e:#}"));
                 }
             }
         }
@@ -458,6 +479,7 @@ struct Bridge {
     context4: ID3D11DeviceContext4,
     fence: ID3D11Fence,
     device12: ID3D12Device,
+    luid: windows::Win32::Foundation::LUID,
     fence12: ID3D12Fence,
     /// On WARP, the copy finishes before `next_frame` returns, so the two software
     /// devices never run at the same time (see `gpu::WARP_SUBMISSIONS`).
@@ -535,6 +557,7 @@ impl Bridge {
             context4,
             fence,
             device12: gpu.device.clone(),
+            luid: gpu.luid,
             fence12,
             software: gpu.software(),
             shared: RefCell::new(None),
@@ -546,15 +569,15 @@ impl Bridge {
     }
 
     fn probe(&self, gpu: &mut Gpu) -> Result<()> {
-        // 8x8 BGRA with distinct channels per pixel; 7x5 of it crosses, so the copy box,
-        // the row pitch and the swizzle all matter.
-        let (w, h) = (7u32, 5u32);
-        let bgra: Vec<u8> = (0..64u32)
-            .flat_map(|i| [i as u8, (i * 3) as u8, (255 - i) as u8, 9])
+        // 80x4 BGRA with distinct channels per pixel; 70x3 of it crosses, so the copy box,
+        // a row pitch of two 256-byte blocks, and the swizzle all matter.
+        let (w, h) = (70u32, 3u32);
+        let bgra: Vec<u8> = (0..320u32)
+            .flat_map(|i| [i as u8, (i * 3) as u8, 255u8.wrapping_sub(i as u8), 9])
             .collect();
         let source = create_texture_with(
             &self.device,
-            (8, 8),
+            (80, 4),
             D3D11_USAGE_DEFAULT,
             D3D11_BIND_SHADER_RESOURCE.0 as u32,
             0,
@@ -580,8 +603,8 @@ impl Bridge {
         )?;
         let back = gpu.run_and_read(&[], &output)?;
         let expected: Vec<u8> = (0..h)
-            .flat_map(|y| (0..w).map(move |x| y * 8 + x))
-            .flat_map(|i| [(255 - i) as u8, (i * 3) as u8, i as u8, 255])
+            .flat_map(|y| (0..w).map(move |x| y * 80 + x))
+            .flat_map(|i| [255u8.wrapping_sub(i as u8), (i * 3) as u8, i as u8, 255])
             .collect();
         ensure!(
             back[..expected.len()] == expected[..],
@@ -593,6 +616,9 @@ impl Bridge {
     /// Copies the top-left `size` of `texture` into the shared texture and signals the
     /// shared fence; returns the fence value that marks the copy.
     fn copy_in(&self, texture: &ID3D11Texture2D, size: (u32, u32)) -> Result<u64> {
+        // On WARP, take the same process-wide turn as D3D12 submissions, so no two software
+        // devices run at once, whichever thread or `Gpu` they belong to.
+        let _turn = self.software.then(crate::gpu::warp_turn);
         let shared = self.shared_texture(size)?;
         let area = D3D11_BOX {
             left: 0,
@@ -630,15 +656,17 @@ impl Bridge {
     fn wait_on_cpu(&self, value: u64) -> Result<()> {
         unsafe {
             let event = CreateEventW(None, false, false, PCWSTR::null())?;
-            let waited = self
-                .fence
-                .SetEventOnCompletion(value, event)
-                .map(|()| WaitForSingleObject(event, COPY_TIMEOUT_MS));
-            let _ = CloseHandle(event);
+            if let Err(e) = self.fence.SetEventOnCompletion(value, event) {
+                let _ = CloseHandle(event);
+                return Err(e.into());
+            }
+            // A timed-out event stays registered with the fence: leave it open rather than
+            // close it and let its handle value be reused.
             ensure!(
-                waited? == WAIT_OBJECT_0,
+                WaitForSingleObject(event, COPY_TIMEOUT_MS) == WAIT_OBJECT_0,
                 "the capture copy did not finish within {COPY_TIMEOUT_MS} ms"
             );
+            let _ = CloseHandle(event);
         }
         Ok(())
     }
@@ -1027,8 +1055,11 @@ mod tests {
                 let _ = InvalidateRect(Some(window), None, true);
             }
             pump();
+            // Only a whole, repainted picture: a frame from the moment of a resize can
+            // arrive before the window has painted its new size.
             if let Some(frame) = capture.next_frame(Duration::from_millis(50)).unwrap()
                 && frame.width >= min_width
+                && all_stripes(&frame.to_image().unwrap())
             {
                 return frame;
             }
@@ -1036,6 +1067,30 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "no {min_width}+ wide frame arrived"
             );
+        }
+    }
+
+    fn all_stripes(image: &RgbaImage) -> bool {
+        let y = image.height / 2;
+        let row: Vec<&[u8]> = (0..image.width)
+            .map(|x| {
+                let i = ((y * image.width + x) * 4) as usize;
+                &image.pixels[i..i + 3]
+            })
+            .collect();
+        STRIPES
+            .iter()
+            .all(|&(r, g, b)| row.contains(&&[r, g, b][..]))
+    }
+
+    /// Destroys the test window even when the test panics.
+    struct OwnedWindow(HWND);
+
+    impl Drop for OwnedWindow {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
         }
     }
 
@@ -1074,12 +1129,13 @@ mod tests {
     fn frames_load_on_the_gpu_like_the_cpu_reads_them() {
         let mut gpu = Gpu::new(crate::gpu::AdapterChoice::Any).unwrap();
         // An odd client width, so rows of the copy are padded to 256 bytes.
-        let window = stripes_window(333, 157);
+        let owned = OwnedWindow(stripes_window(333, 157));
+        let window = owned.0;
         let mut capture = WindowCapture::for_gpu(window, &mut gpu).unwrap();
         println!("capture {}", capture.path());
         if !capture.on_gpu() {
             assert!(
-                std::env::var("THREESCALE_EXPECT_GPU_CAPTURE").is_err(),
+                !std::env::var("THREESCALE_EXPECT_GPU_CAPTURE").is_ok_and(|v| v == "1"),
                 "expected frames to stay on the GPU, but capture goes {}",
                 capture.path()
             );
@@ -1114,8 +1170,5 @@ mod tests {
         check_loaded(&mut gpu, &resized);
         assert!(capture.take_notice().is_none(), "{}", capture.path());
         assert!(capture.on_gpu());
-        unsafe {
-            let _ = DestroyWindow(window);
-        }
     }
 }

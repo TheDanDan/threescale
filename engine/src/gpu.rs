@@ -384,6 +384,9 @@ impl Gpu {
     /// replaced rather than reset.
     fn command_list(&mut self) -> Result<ID3D12GraphicsCommandList> {
         if let Some((allocator, list)) = &self.commands {
+            // An error while recording can leave the list open, and an open list must not
+            // be reset; closing a closed list only fails, harmlessly.
+            let _ = unsafe { list.Close() };
             let reset = unsafe { allocator.Reset().and_then(|()| list.Reset(allocator, None)) };
             if reset.is_ok() {
                 return Ok(list.clone());
@@ -573,16 +576,29 @@ impl Gpu {
         unsafe {
             self.queue.Signal(&self.fence, self.fence_value)?;
             let event = CreateEventW(None, false, false, windows::core::PCWSTR::null())?;
-            let waited = self
-                .fence
-                .SetEventOnCompletion(self.fence_value, event)
-                .map(|()| WaitForSingleObject(event, LOAD_TIMEOUT_MS));
-            let _ = CloseHandle(event);
-            if waited? != WAIT_OBJECT_0 {
+            if let Err(e) = self.fence.SetEventOnCompletion(self.fence_value, event) {
+                let _ = CloseHandle(event);
+                return Err(e.into());
+            }
+            if WaitForSingleObject(event, LOAD_TIMEOUT_MS) != WAIT_OBJECT_0 {
+                // The other device never signalled. The queue would wait on it forever and
+                // take every later submission with it, so release it from the CPU, then let
+                // the queue drain before reporting the stall.
+                if ready.0.GetCompletedValue() < ready.1 {
+                    let _ = ready.0.Signal(ready.1);
+                }
+                let drained = WaitForSingleObject(event, LOAD_TIMEOUT_MS) == WAIT_OBJECT_0;
+                if drained {
+                    let _ = CloseHandle(event);
+                }
+                // Otherwise the event stays registered with the fence, so it is left open
+                // rather than closed and its handle value reused.
                 bail!(
-                    "the GPU did not finish loading a captured frame within {LOAD_TIMEOUT_MS} ms"
+                    "the GPU did not finish loading a captured frame within {LOAD_TIMEOUT_MS} ms{}",
+                    if drained { "" } else { ", and is still busy" }
                 );
             }
+            let _ = CloseHandle(event);
         }
         if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
             bail!("GPU device removed: {reason}");
@@ -592,13 +608,7 @@ impl Gpu {
 
     /// On WARP, the process-wide turn for a submission (see [`WARP_SUBMISSIONS`]).
     fn warp_turn(&self) -> Option<MutexGuard<'static, ()>> {
-        // The guard only orders submissions; a panic elsewhere while it was held leaves
-        // nothing to repair, so a poisoned lock is still usable.
-        self.software.then(|| {
-            WARP_SUBMISSIONS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        })
+        self.software.then(warp_turn)
     }
 
     fn wait_idle(&mut self) -> Result<()> {
@@ -614,6 +624,16 @@ impl Gpu {
         }
         Ok(())
     }
+}
+
+/// The process-wide turn for work on WARP (see [`WARP_SUBMISSIONS`]), for this module's
+/// submissions and for the capture's D3D11 work on WARP.
+pub(crate) fn warp_turn() -> MutexGuard<'static, ()> {
+    // The guard only orders submissions; a panic elsewhere while it was held leaves
+    // nothing to repair, so a poisoned lock is still usable.
+    WARP_SUBMISSIONS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 fn shared_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature> {
