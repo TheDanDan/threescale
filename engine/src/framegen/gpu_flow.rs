@@ -23,6 +23,8 @@ pub struct Flow {
     divisor: u32,
     /// Intermediate planes and fields for the last flow size, reused while it holds.
     scratch: Option<((u32, u32), Scratch)>,
+    /// The pair whose flow the fields hold, from [`Flow::estimate`]: key, frame size, divisor.
+    estimated: Option<(u64, (u32, u32), u32)>,
 }
 
 /// The largest supported [`Flow::set_divisor`].
@@ -154,6 +156,7 @@ impl Flow {
             warp: gpu.kernel(shaders::FLOW_WARP)?,
             divisor: 1,
             scratch: None,
+            estimated: None,
         })
     }
 
@@ -165,6 +168,10 @@ impl Flow {
             (1..=MAX_DIVISOR).contains(&divisor),
             "flow divisor must be 1 to {MAX_DIVISOR}, got {divisor}"
         );
+        if divisor != self.divisor {
+            // A flow estimated at another scale is not the one a warp would expect.
+            self.estimated = None;
+        }
         self.divisor = divisor;
         Ok(())
     }
@@ -174,7 +181,8 @@ impl Flow {
     }
 
     /// Writes the frame at time `t` in [0, 1] between `previous` and `next` (packed RGBA8,
-    /// `size` pixels each) into `output`, and waits for the GPU.
+    /// `size` pixels each) into `output`, and waits for the GPU. One submission:
+    /// [`Flow::estimate`] and [`Flow::warp`] together.
     pub fn interpolate(
         &mut self,
         gpu: &mut Gpu,
@@ -184,16 +192,77 @@ impl Flow {
         t: f32,
         output: &Buffer,
     ) -> Result<()> {
-        ensure!((0.0..=1.0).contains(&t), "t must be in [0, 1], got {t}");
-        ensure!(size.0 > 0 && size.1 > 0, "empty frame");
-        let bytes = u64::from(size.0) * u64::from(size.1) * 4;
-        for (name, buffer) in [("previous", previous), ("next", next), ("output", output)] {
-            ensure!(
-                buffer.size >= bytes,
-                "{name} buffer holds {} bytes, needs {bytes}",
-                buffer.size
-            );
-        }
+        check_t(t)?;
+        check_buffers(
+            size,
+            &[("previous", previous), ("next", next), ("output", output)],
+        )?;
+        // The fields are overwritten, whatever pair they held.
+        self.estimated = None;
+        let levels = self.prepare(gpu, size)?;
+        let mut steps = self.flow_steps(&levels, previous, next, size);
+        steps.push(self.warp_step(&levels, previous, next, size, t, output));
+        submit(gpu, &steps)
+    }
+
+    /// Computes the flow between `previous` and `next` and keeps it for [`Flow::warp`]
+    /// under `key`, which names the pair (the caller's choice). Waits for the GPU.
+    pub fn estimate(
+        &mut self,
+        gpu: &mut Gpu,
+        previous: &Buffer,
+        next: &Buffer,
+        size: (u32, u32),
+        key: u64,
+    ) -> Result<()> {
+        check_buffers(size, &[("previous", previous), ("next", next)])?;
+        self.estimated = None;
+        let levels = self.prepare(gpu, size)?;
+        let steps = self.flow_steps(&levels, previous, next, size);
+        submit(gpu, &steps)?;
+        self.estimated = Some((key, size, self.divisor));
+        Ok(())
+    }
+
+    /// The pair whose flow [`Flow::estimate`] last computed, if it is still valid.
+    pub fn estimated(&self) -> Option<u64> {
+        self.estimated
+            .filter(|&(_, _, divisor)| divisor == self.divisor)
+            .map(|(key, _, _)| key)
+    }
+
+    /// Writes the frame at time `t` between the pair last given to [`Flow::estimate`]
+    /// under `key` into `output`, and waits for the GPU. `previous` and `next` must be
+    /// that pair's frames, unchanged. Refuses any other key, so a stale flow is an error
+    /// rather than a wrong frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warp(
+        &mut self,
+        gpu: &mut Gpu,
+        previous: &Buffer,
+        next: &Buffer,
+        size: (u32, u32),
+        t: f32,
+        output: &Buffer,
+        key: u64,
+    ) -> Result<()> {
+        check_t(t)?;
+        check_buffers(
+            size,
+            &[("previous", previous), ("next", next), ("output", output)],
+        )?;
+        ensure!(
+            self.estimated == Some((key, size, self.divisor)),
+            "no flow estimated for this pair at this size and scale"
+        );
+        let levels = levels(size.0.div_ceil(self.divisor), size.1.div_ceil(self.divisor));
+        let step = self.warp_step(&levels, previous, next, size, t, output);
+        submit(gpu, &[step])
+    }
+
+    /// Allocates the scratch buffers for `size` if the flow size changed, and returns the
+    /// pyramid levels.
+    fn prepare(&mut self, gpu: &Gpu, size: (u32, u32)) -> Result<Vec<Level>> {
         let flow_size = (size.0.div_ceil(self.divisor), size.1.div_ceil(self.divisor));
         let levels = levels(flow_size.0, flow_size.1);
         if self
@@ -213,9 +282,19 @@ impl Flow {
             };
             self.scratch = Some((flow_size, scratch));
         }
-        let scratch = &self.scratch.as_ref().unwrap().1;
-        let finest = levels[0];
+        Ok(levels)
+    }
 
+    /// Luma, pyramid, matching both ways and the median: everything before the warp.
+    fn flow_steps<'a>(
+        &'a self,
+        levels: &[Level],
+        previous: &'a Buffer,
+        next: &'a Buffer,
+        size: (u32, u32),
+    ) -> Vec<Step<'a>> {
+        let scratch = &self.scratch.as_ref().expect("prepared").1;
+        let finest = levels[0];
         let luma_constants = vec![finest.width, finest.height, size.0, size.1, self.divisor];
         let mut steps: Vec<Step> = Vec::new();
         let mut push = |kernel, constants, inputs, buffers, groups| {
@@ -319,9 +398,24 @@ impl Flow {
             ],
             groups(finest.cols, finest.rows),
         );
-        push(
-            &self.warp,
-            vec![
+        steps
+    }
+
+    /// The occlusion-aware warp of the full frames at `t`, from the fields in scratch.
+    fn warp_step<'a>(
+        &'a self,
+        levels: &[Level],
+        previous: &'a Buffer,
+        next: &'a Buffer,
+        size: (u32, u32),
+        t: f32,
+        output: &'a Buffer,
+    ) -> Step<'a> {
+        let scratch = &self.scratch.as_ref().expect("prepared").1;
+        let finest = levels[0];
+        Step {
+            kernel: &self.warp,
+            constants: vec![
                 size.0,
                 size.1,
                 finest.cols,
@@ -329,29 +423,49 @@ impl Flow {
                 t.to_bits(),
                 (self.divisor as f32).to_bits(),
             ],
-            vec![],
-            vec![
+            inputs: vec![],
+            buffers: vec![
                 &scratch.forward_final,
                 &scratch.backward_final,
                 output,
                 previous,
                 next,
             ],
-            groups(size.0, size.1),
-        );
-
-        let dispatches: Vec<Dispatch> = steps
-            .iter()
-            .map(|step| Dispatch {
-                kernel: step.kernel,
-                constants: &step.constants,
-                inputs: &step.inputs,
-                buffers: &step.buffers,
-                groups: step.groups,
-            })
-            .collect();
-        gpu.run(&dispatches)
+            groups: groups(size.0, size.1),
+        }
     }
+}
+
+fn check_t(t: f32) -> Result<()> {
+    ensure!((0.0..=1.0).contains(&t), "t must be in [0, 1], got {t}");
+    Ok(())
+}
+
+fn check_buffers(size: (u32, u32), buffers: &[(&str, &Buffer)]) -> Result<()> {
+    ensure!(size.0 > 0 && size.1 > 0, "empty frame");
+    let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+    for (name, buffer) in buffers {
+        ensure!(
+            buffer.size >= bytes,
+            "{name} buffer holds {} bytes, needs {bytes}",
+            buffer.size
+        );
+    }
+    Ok(())
+}
+
+fn submit(gpu: &mut Gpu, steps: &[Step]) -> Result<()> {
+    let dispatches: Vec<Dispatch> = steps
+        .iter()
+        .map(|step| Dispatch {
+            kernel: step.kernel,
+            constants: &step.constants,
+            inputs: &step.inputs,
+            buffers: &step.buffers,
+            groups: step.groups,
+        })
+        .collect();
+    gpu.run(&dispatches)
 }
 
 #[cfg(test)]
@@ -513,6 +627,86 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn estimate_then_warp_matches_interpolate_bit_for_bit() {
+        let mut gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+        let mut flow = Flow::new(&gpu).unwrap();
+        flow.set_divisor(2).unwrap();
+        let (w, h) = (100u32, 60u32);
+        let (a, b) = (shifted(w, h, 0.0, 0.0), shifted(w, h, 5.0, -3.0));
+        let (previous, next) = (
+            gpu.upload(&a.pixels).unwrap(),
+            gpu.upload(&b.pixels).unwrap(),
+        );
+        let output = gpu.buffer(a.pixels.len() as u64).unwrap();
+        let ts = [0.2f32, 0.5, 0.9];
+        let mut whole = Vec::new();
+        for t in ts {
+            flow.interpolate(&mut gpu, &previous, &next, (w, h), t, &output)
+                .unwrap();
+            whole.push(gpu.run_and_read(&[], &output).unwrap());
+        }
+        // One estimate, then several warps from it.
+        flow.estimate(&mut gpu, &previous, &next, (w, h), 7)
+            .unwrap();
+        assert_eq!(flow.estimated(), Some(7));
+        for (t, expected) in ts.into_iter().zip(&whole) {
+            flow.warp(&mut gpu, &previous, &next, (w, h), t, &output, 7)
+                .unwrap();
+            assert!(
+                gpu.run_and_read(&[], &output).unwrap() == *expected,
+                "t={t}"
+            );
+        }
+    }
+
+    #[test]
+    fn warp_refuses_a_flow_it_does_not_hold() {
+        let mut gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+        let mut flow = Flow::new(&gpu).unwrap();
+        let (w, h) = (64u32, 48u32);
+        let a = shifted(w, h, 0.0, 0.0);
+        let frame = gpu.upload(&a.pixels).unwrap();
+        let output = gpu.buffer(a.pixels.len() as u64).unwrap();
+        // Nothing estimated yet.
+        assert!(
+            flow.warp(&mut gpu, &frame, &frame, (w, h), 0.5, &output, 1)
+                .is_err()
+        );
+        flow.estimate(&mut gpu, &frame, &frame, (w, h), 1).unwrap();
+        // Another pair, another size, or a new scale.
+        assert!(
+            flow.warp(&mut gpu, &frame, &frame, (w, h), 0.5, &output, 2)
+                .is_err()
+        );
+        assert!(
+            flow.warp(&mut gpu, &frame, &frame, (w, h - 8), 0.5, &output, 1)
+                .is_err()
+        );
+        flow.warp(&mut gpu, &frame, &frame, (w, h), 0.5, &output, 1)
+            .unwrap();
+        // The same scale again keeps the flow; a new scale drops it, even on the way back,
+        // and says so, so a caller that checks `estimated` estimates again.
+        flow.set_divisor(1).unwrap();
+        assert_eq!(flow.estimated(), Some(1));
+        flow.set_divisor(2).unwrap();
+        assert_eq!(flow.estimated(), None);
+        flow.set_divisor(1).unwrap();
+        assert_eq!(flow.estimated(), None);
+        assert!(
+            flow.warp(&mut gpu, &frame, &frame, (w, h), 0.5, &output, 1)
+                .is_err()
+        );
+        flow.estimate(&mut gpu, &frame, &frame, (w, h), 1).unwrap();
+        // An interpolate overwrites the fields.
+        flow.interpolate(&mut gpu, &frame, &frame, (w, h), 0.5, &output)
+            .unwrap();
+        assert!(
+            flow.warp(&mut gpu, &frame, &frame, (w, h), 0.5, &output, 1)
+                .is_err()
+        );
     }
 
     #[test]

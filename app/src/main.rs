@@ -3,7 +3,14 @@
 //! - `threescale capture --window <title>` records a window to PNGs (debug tool).
 //! - `threescale scale --window <title>` shows the window full screen through the
 //!   click-through overlay, optionally with x2 frame generation (`--framegen 2`), and
-//!   reports latency and output frame times.
+//!   reports latency and output frame times. `--framegen media` shows one frame per
+//!   display refresh instead, for video (see `media.rs`).
+//! - `threescale demo [--fps N]` opens a window with a moving test pattern at a fixed rate.
+
+#[cfg(windows)]
+mod demo;
+#[cfg(windows)]
+mod media;
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
@@ -11,6 +18,7 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("capture") => capture(&args[1..]),
         Some("scale") => scale(&args[1..]),
+        Some("demo") => demo::run(&args[1..]),
         _ => device_check(&args),
     }
 }
@@ -109,7 +117,7 @@ fn pick_window(title: &str) -> anyhow::Result<(windows::Win32::Foundation::HWND,
     }
 }
 
-/// `threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--framegen 1|2] [--flow-scale auto|1|2|3|4] [--warp]`
+/// `threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--framegen 1|2|media] [--flow-scale auto|1|2|3|4] [--warp]`
 #[cfg(windows)]
 fn scale(args: &[String]) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
@@ -126,6 +134,7 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
     let mut seconds = None;
     let mut adapter = AdapterChoice::Hardware;
     let mut framegen = 1u32;
+    let mut media = false;
     // None: pick from the frame size.
     let mut flow_divisor: Option<u32> = None;
     let mut flow_changes = 0usize;
@@ -156,18 +165,31 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             }
             "--scaler" => scaler = value()?.parse()?,
             "--framegen" => {
-                framegen = value()?.parse().context("--framegen must be 1 or 2")?;
-                if !(1..=2).contains(&framegen) {
-                    bail!(
-                        "--framegen must be 1 (off) or 2; higher multipliers are not implemented yet"
-                    );
+                let text = value()?;
+                media = text == "media";
+                if !media {
+                    framegen = text
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=2).contains(n))
+                        .with_context(|| format!("--framegen must be 1 (off), 2, or media (one frame per refresh, for video); got {text}"))?;
                 }
             }
             other => bail!("unknown argument {other}"),
         }
     }
-    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--framegen 1|2] [--flow-scale auto|1|2|3|4] [--warp]")?;
+    let title = title.context("usage: threescale scale --window <title> [--seconds N] [--scaler nearest|integer|bilinear|fsr[:stops]] [--framegen 1|2|media] [--flow-scale auto|1|2|3|4] [--warp]")?;
     let (window, name) = pick_window(&title)?;
+    if media {
+        return media::run(media::Options {
+            window,
+            name,
+            adapter,
+            scaler,
+            flow_divisor,
+            seconds,
+        });
+    }
     let mut gpu = Gpu::new(adapter)?;
     let mut overlay = Overlay::over_monitor_of(&gpu, window)?;
     let mut capture = WindowCapture::new(window)?;

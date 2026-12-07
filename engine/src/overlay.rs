@@ -5,7 +5,9 @@
 use std::sync::Once;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -17,6 +19,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -25,6 +28,7 @@ use windows::core::{Interface, w};
 
 use crate::gpu::{Buffer, Finish, Gpu};
 use crate::layout::{Rect, row_pitch};
+use crate::media::FrameStats;
 use crate::scale::{Scaler, Scaling, Target};
 
 /// Three, so one frame can be rendered ahead (paced frame generation) while another is
@@ -40,25 +44,29 @@ pub struct Overlay {
     pitch: u32,
     output: Buffer,
     scaling: Scaling,
+    /// Signalled when the swap chain can take another frame, for a paced overlay.
+    waitable: Option<HANDLE>,
 }
 
 impl Overlay {
     /// Covers the whole monitor that `target` is on.
     pub fn over_monitor_of(gpu: &Gpu, target: HWND) -> Result<Self> {
-        make_dpi_aware();
-        let monitor = unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) };
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe { GetMonitorInfoW(monitor, &mut info) }
-            .ok()
-            .context("GetMonitorInfoW failed")?;
-        Self::at(gpu, info.rcMonitor)
+        Self::at_with(gpu, monitor_area(target)?, false)
+    }
+
+    /// Like [`Overlay::over_monitor_of`], with at most one frame queued and a
+    /// [`Overlay::wait_for_frame`] that returns once the swap chain can take another: the
+    /// caller renders one frame per refresh, each for a vblank it can predict.
+    pub fn over_monitor_of_paced(gpu: &Gpu, target: HWND) -> Result<Self> {
+        Self::at_with(gpu, monitor_area(target)?, true)
     }
 
     /// Covers `area`, in physical screen pixels.
     pub fn at(gpu: &Gpu, area: RECT) -> Result<Self> {
+        Self::at_with(gpu, area, false)
+    }
+
+    fn at_with(gpu: &Gpu, area: RECT, paced: bool) -> Result<Self> {
         make_dpi_aware();
         let width = (area.right - area.left) as u32;
         let height = (area.bottom - area.top) as u32;
@@ -78,7 +86,11 @@ impl Overlay {
             Scaling: DXGI_SCALING_NONE,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: 0,
+            Flags: if paced {
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
+            } else {
+                0
+            },
             ..Default::default()
         };
         let swap_chain: IDXGISwapChain3 =
@@ -90,6 +102,13 @@ impl Overlay {
         let back_buffers = (0..BACK_BUFFERS)
             .map(|i| unsafe { swap_chain.GetBuffer::<ID3D12Resource>(i) })
             .collect::<windows::core::Result<Vec<_>>>()?;
+        let waitable = if paced {
+            unsafe { swap_chain.SetMaximumFrameLatency(1) }
+                .context("limiting the overlay to one queued frame")?;
+            Some(unsafe { swap_chain.GetFrameLatencyWaitableObject() })
+        } else {
+            None
+        };
         let pitch = row_pitch(width);
         Ok(Self {
             window,
@@ -100,6 +119,7 @@ impl Overlay {
             pitch,
             output: gpu.buffer(u64::from(pitch) * u64::from(height))?,
             scaling: Scaling::new(gpu)?,
+            waitable,
         })
     }
 
@@ -170,6 +190,35 @@ impl Overlay {
         (stats.SyncQPCTime > 0).then(|| (stats.PresentCount, qpc_to_100ns(stats.SyncQPCTime)))
     }
 
+    /// For a paced overlay: waits up to `timeout_ms` until the swap chain can take another
+    /// frame. Returns whether it can. An overlay that is not paced never waits.
+    pub fn wait_for_frame(&self, timeout_ms: u32) -> bool {
+        match self.waitable {
+            Some(handle) => {
+                (unsafe { WaitForSingleObjectEx(handle, timeout_ms, true) }) == WAIT_OBJECT_0
+            }
+            None => true,
+        }
+    }
+
+    /// DXGI's statistics for the last present the display showed, if it has any.
+    pub fn frame_statistics(&self) -> Option<FrameStats> {
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.ok()?;
+        (stats.SyncQPCTime > 0).then(|| FrameStats {
+            present_count: stats.PresentCount,
+            refresh_count: stats.SyncRefreshCount,
+            vblank: qpc_to_100ns(stats.SyncQPCTime),
+        })
+    }
+
+    /// The number the next [`Overlay::flip`] will have in [`FrameStats::present_count`].
+    pub fn next_present_count(&self) -> Option<u32> {
+        unsafe { self.swap_chain.GetLastPresentCount() }
+            .ok()
+            .map(|count| count.wrapping_add(1))
+    }
+
     /// Shows the last rendered back buffer on the next vblank. Returns the time of the
     /// present call on the capture clock.
     pub fn flip(&mut self) -> Result<i64> {
@@ -183,6 +232,9 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
+            if let Some(handle) = self.waitable {
+                let _ = CloseHandle(handle);
+            }
             let _ = DestroyWindow(self.window);
         }
     }
@@ -230,6 +282,20 @@ pub fn pump_messages() {
             DispatchMessageW(&message);
         }
     }
+}
+
+/// The area of the monitor that `target` is on, in physical screen pixels.
+fn monitor_area(target: HWND) -> Result<RECT> {
+    make_dpi_aware();
+    let monitor = unsafe { MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .ok()
+        .context("GetMonitorInfoW failed")?;
+    Ok(info.rcMonitor)
 }
 
 fn make_dpi_aware() {
