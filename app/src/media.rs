@@ -9,15 +9,13 @@ use anyhow::Result;
 use engine::capture::WindowCapture;
 use engine::flow_scale::{FlowScale, Step};
 use engine::framegen::gpu_flow::{Flow, MAX_DIVISOR, auto_divisor};
-use engine::gpu::{AdapterChoice, Buffer, Gpu};
+use engine::gpu::{Buffer, Gpu};
 use engine::media::{Admit, ContentClock, DisplayClock, Pick, SLOTS, Timeline};
 use engine::overlay::{Overlay, now_100ns, pump_messages, refresh_period};
 use engine::pacing::{TICKS_PER_SECOND, WORK_BUDGET, displayed_frame_times};
-use engine::scale::Scaler;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-use windows::core::BOOL;
+
+use crate::session::Session;
 
 /// Blending stops when the flow is at its smallest and still over budget this many pairs
 /// in a row...
@@ -28,24 +26,6 @@ const NEAREST_REFRESHES: u64 = 600;
 /// Check the compositor's refresh period this often, in refreshes, for a mode change.
 const REFRESH_CHECK: u64 = 120;
 
-/// Set by Ctrl+C or a closing console, so the run ends with its report.
-static STOP: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "system" fn on_console_event(_event: u32) -> BOOL {
-    STOP.store(true, Ordering::SeqCst);
-    true.into()
-}
-
-pub struct Options {
-    pub window: HWND,
-    pub name: String,
-    pub adapter: AdapterChoice,
-    pub scaler: Scaler,
-    /// `None`: choose from the frame size, then adapt to the measured cost.
-    pub flow_divisor: Option<u32>,
-    pub seconds: Option<f64>,
-}
-
 /// Frames for one source size: [`SLOTS`] held frames and the generated one.
 struct Frames {
     size: (u32, u32),
@@ -53,15 +33,17 @@ struct Frames {
     generated: Buffer,
 }
 
-pub fn run(options: Options) -> Result<()> {
-    let Options {
+pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> Result<()> {
+    let Session {
         window,
         name,
         adapter,
         scaler,
         flow_divisor,
         seconds,
-    } = options;
+        stop_hint,
+        ..
+    } = session;
     let mut gpu = Gpu::new(adapter)?;
     let mut overlay = Overlay::over_monitor_of_paced(&gpu, window)?;
     let mut capture = WindowCapture::new(window)?;
@@ -71,16 +53,14 @@ pub fn run(options: Options) -> Result<()> {
     let mut display = DisplayClock::new(nominal);
     let mut clock = ContentClock::default();
     clock.set_refresh(nominal as f64);
-    // Ctrl+C stops the loop rather than the process, so the report still prints.
-    let _ = unsafe { SetConsoleCtrlHandler(Some(on_console_event), true) };
     let mut timeline = Timeline::new(nominal as f64);
     let mut flow_scale = FlowScale::new(1, MAX_DIVISOR, flow_divisor.is_none());
     let (w, h) = overlay.size();
-    println!(
-        "media mode: showing {name:?} at {w}x{h}, one frame per refresh at {:.2} Hz, with {scaler:?}, on {}; close the window or press Ctrl+C to stop",
+    log(format!(
+        "media mode: showing {name:?} at {w}x{h}, one frame per refresh at {:.2} Hz, with {scaler:?}, on {}; {stop_hint}",
         TICKS_PER_SECOND as f64 / nominal as f64,
         gpu.adapter_name
-    );
+    ));
 
     let mut frames: Option<Frames> = None;
     let started = Instant::now();
@@ -96,13 +76,13 @@ pub fn run(options: Options) -> Result<()> {
     // The swap chain signals once per present; only wait when the last pass presented.
     let mut presented = false;
     while seconds.is_none_or(|limit| started.elapsed().as_secs_f64() < limit) {
-        if STOP.load(Ordering::SeqCst) {
-            println!("stopping");
+        if stop.load(Ordering::SeqCst) {
+            log("stopping".to_string());
             break;
         }
         pump_messages();
         if !unsafe { IsWindow(Some(window)) }.as_bool() {
-            println!("the window closed");
+            log("the window closed".to_string());
             break;
         }
         // One frame queued: this returns once a refresh has taken the previous one.
@@ -134,7 +114,7 @@ pub fn run(options: Options) -> Result<()> {
                 flow.set_divisor(divisor)?;
                 over_at_max = 0;
                 pair_ms.clear();
-                println!(
+                log(format!(
                     "{}x{} source: optical flow at 1/{divisor}{}",
                     size.0,
                     size.1,
@@ -143,7 +123,7 @@ pub fn run(options: Options) -> Result<()> {
                     } else {
                         ", adapts to the measured cost"
                     }
-                );
+                ));
             }
             let admit = clock.on_frame(frame.system_time);
             if admit == Admit::Ignore {
@@ -154,10 +134,10 @@ pub fn run(options: Options) -> Result<()> {
             gpu.upload_into(&buffers.slots[slot], &frame.image.pixels)?;
             if timeline.push(slot, admit).is_some() {
                 let period = clock.period().unwrap_or(0.0);
-                println!(
+                log(format!(
                     "a frame arrived late: media mode now delays the picture by {:.0} ms",
                     timeline.delay(period) / 10_000.0
-                );
+                ));
                 reported_delay_ms = Some(timeline.delay(period) / 10_000.0);
             }
         }
@@ -169,10 +149,10 @@ pub fn run(options: Options) -> Result<()> {
         if let Some(period) = clock.period() {
             let delay_ms = timeline.delay(period) / 10_000.0;
             if reported_delay_ms.is_none_or(|ms| (ms - delay_ms).abs() >= 5.0) {
-                println!(
+                log(format!(
                     "source at {:.3} fps; media mode delays the picture by {delay_ms:.0} ms, so set the player's audio delay to +{delay_ms:.0} ms to keep lip sync",
                     TICKS_PER_SECOND as f64 / period
-                );
+                ));
                 reported_delay_ms = Some(delay_ms);
             }
         }
@@ -184,10 +164,10 @@ pub fn run(options: Options) -> Result<()> {
             // The display mode changed: measure the new refresh from scratch.
             nominal = period;
             display = DisplayClock::new(nominal);
-            println!(
+            log(format!(
                 "the display now runs at {:.2} Hz",
                 TICKS_PER_SECOND as f64 / nominal as f64
-            );
+            ));
         }
         if let Some(stats) = overlay.frame_statistics() {
             display.on_stats(stats);
@@ -262,11 +242,11 @@ pub fn run(options: Options) -> Result<()> {
                             over_at_max = 0;
                             cost_fallbacks += 1;
                             nearest_until = refreshes + NEAREST_REFRESHES;
-                            println!(
+                            log(format!(
                                 "interpolating takes {:.2} ms against a {:.2} ms budget even at the smallest flow: showing whole frames for {NEAREST_REFRESHES} refreshes",
                                 work / 10_000.0,
                                 budget / 10_000.0
-                            );
+                            ));
                         }
                     } else {
                         over_at_max = 0;
@@ -276,25 +256,25 @@ pub fn run(options: Options) -> Result<()> {
                     flow.set_divisor(divisor)?;
                     flow_changes += 1;
                     pair_ms.clear();
-                    println!(
+                    log(format!(
                         "a new pair took {:.2} ms against a {:.2} ms budget: optical flow now at 1/{divisor}",
                         work / 10_000.0,
                         budget / 10_000.0
-                    );
+                    ));
                 }
             }
         }
     }
 
     if let Some(stats) = displayed_frame_times(&displayed) {
-        println!(
+        log(format!(
             "output {:.1} fps; frame time (displayed) p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
             stats.fps, stats.p50_ms, stats.p95_ms, stats.p99_ms
-        );
+        ));
     }
     pair_ms.sort_by(f64::total_cmp);
     let period = clock.period();
-    println!(
+    log(format!(
         "media: {refreshes} refreshes, {blended} blended, {held} held; {pairs} pairs, {} late frames, {cost_fallbacks} cost fallbacks; source {}; {} restarts; video delay {}; flow at 1/{} ({flow_changes} changes), new-pair refresh p50 {:.2} ms",
         timeline.late(),
         period.map_or("rate unknown".to_string(), |p| format!(
@@ -308,6 +288,6 @@ pub fn run(options: Options) -> Result<()> {
         )),
         flow_scale.divisor(),
         pair_ms.get(pair_ms.len() / 2).copied().unwrap_or(f64::NAN),
-    );
+    ));
     Ok(())
 }

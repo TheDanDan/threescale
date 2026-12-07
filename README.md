@@ -20,6 +20,12 @@ Golden images live in `engine/tests/golden/`. When a change to a shader is inten
 
 MIT. Do not copy code from GPL projects (Magpie included) or anything from Lossless Scaling.
 
+## The window
+
+Run `threescale` with no arguments, or double-click `threescale.exe`. Pick the window to scale, a mode (scale only,
+games with x2 frame generation, or video) and a scaler, then press Start or Ctrl+Shift+F11. The log underneath shows
+what the command line would print, including the audio delay to set in your player in video mode.
+
 ## Video (media mode)
 
 ```

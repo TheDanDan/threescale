@@ -50,6 +50,25 @@ jobs:
           if ($code -ne 0) { Write-Error "media mode exited with $code"; exit 1 }
           $text = $lines -join "`n"
           if ($text -notmatch '(\d+) blended' -or [int]$Matches[1] -eq 0) { Write-Error "media mode blended no frames"; exit 1 }
+      - name: GUI smoke test on the demo source (WARP)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $exe = "target\release\threescale.exe"
+          $demo = Start-Process -FilePath $exe -ArgumentList "demo","--fps","24","--seconds","40" -PassThru
+          Start-Sleep -Seconds 3
+          $lines = & $exe gui --smoke "ThreeScale demo" --seconds 8 --warp 2>&1
+          $code = $LASTEXITCODE
+          $lines | ForEach-Object { Write-Host $_ }
+          Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue
+          if ($code -ne 0) { Write-Error "GUI smoke test exited with $code"; exit 1 }
+      - name: Upload the GUI screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gui-screenshot
+          path: gui.png
+          if-no-files-found: ignore
       - name: Upload golden diffs on failure
         if: failure()
         uses: actions/upload-artifact@v4
