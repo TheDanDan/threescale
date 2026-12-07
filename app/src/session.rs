@@ -50,7 +50,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
     let mut flow_changes = 0usize;
     let mut gpu = Gpu::new(adapter)?;
     let mut overlay = Overlay::over_monitor_of(&gpu, window)?;
-    let mut capture = WindowCapture::new(window)?;
+    let mut capture = WindowCapture::for_gpu(window, &mut gpu)?;
     let mut flow = Flow::new(&gpu)?;
     let refresh = refresh_period().unwrap_or(TICKS_PER_SECOND / 60);
     let (w, h) = overlay.size();
@@ -59,6 +59,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         TICKS_PER_SECOND as f64 / refresh as f64,
         gpu.adapter_name
     ));
+    log(format!("capture: {}", capture.path()));
 
     // Two frame buffers that swap roles: the previous source frame and the newest one.
     let mut frames: Option<((u32, u32), [engine::gpu::Buffer; 2])> = None;
@@ -69,6 +70,8 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
     let mut flow_scale = FlowScale::new(1, MAX_DIVISOR, flow_divisor.is_none());
     let started = Instant::now();
     let mut latencies_ms = Vec::new();
+    // From a frame's arrival until it is in GPU memory: the capture's own cost.
+    let mut load_ms = Vec::new();
     let mut presents = Vec::new();
     // (present count, vblank time) as the display reports them.
     let mut displayed: Vec<(u32, i64)> = Vec::new();
@@ -90,13 +93,16 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         let Some(frame) = capture.next_frame(Duration::from_millis(100))? else {
             continue;
         };
-        let size = (frame.image.width, frame.image.height);
+        if let Some(notice) = capture.take_notice() {
+            log(notice);
+        }
+        let size = (frame.width, frame.height);
         if size.0 == 0 || size.1 == 0 {
             continue;
         }
         if frames.as_ref().is_none_or(|(s, _)| *s != size) {
             // New size: fresh buffers, and no interpolation across the change.
-            let bytes = frame.image.pixels.len() as u64;
+            let bytes = frame.bytes();
             frames = Some((size, [gpu.buffer(bytes)?, gpu.buffer(bytes)?]));
             generated = Some(gpu.buffer(bytes)?);
             have_previous = false;
@@ -126,7 +132,8 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         }
         let buffers = &frames.as_ref().unwrap().1;
         newest ^= 1;
-        gpu.upload_into(&buffers[newest], &frame.image.pixels)?;
+        frame.load_into(&mut gpu, &buffers[newest])?;
+        load_ms.push((now_100ns() - frame.arrived) as f64 / 10_000.0);
         pacer.on_capture(frame.system_time);
         if framegen == 2
             && have_previous
@@ -215,6 +222,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         latencies_ms.push((presented - frame.arrived) as f64 / 10_000.0);
     }
     report_latency(&latencies_ms, started.elapsed().as_secs_f64(), log);
+    report_load(&load_ms, capture.path(), log);
     // What the display showed, from DXGI; the present calls only say when we handed frames over.
     let (source, stats) = match displayed_frame_times(&displayed) {
         Some(stats) => ("displayed", Some(stats)),
@@ -266,6 +274,21 @@ fn wait_until(target: i64, now: impl Fn() -> i64) {
             std::hint::spin_loop();
         }
     }
+}
+
+/// How long frames took from arrival to GPU memory, and which way they went.
+pub fn report_load(load_ms: &[f64], path: &str, log: &mut dyn FnMut(String)) {
+    if load_ms.is_empty() {
+        return;
+    }
+    let mut sorted = load_ms.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
+    log(format!(
+        "capture to GPU: p50 {:.2} ms, p95 {:.2} ms, {path}",
+        at(0.5),
+        at(0.95)
+    ));
 }
 
 /// Latency here is from receiving a captured frame to our Present call for it.

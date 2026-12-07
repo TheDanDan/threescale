@@ -16,13 +16,14 @@ use std::mem::ManuallyDrop;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, bail, ensure};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::image::RgbaImage;
@@ -55,12 +56,25 @@ pub struct Gpu {
     software: bool,
     pub(crate) device: ID3D12Device,
     pub(crate) queue: ID3D12CommandQueue,
+    /// The adapter the device is on, so a capture device can be made on the same one.
+    pub(crate) luid: LUID,
     fence: ID3D12Fence,
     fence_value: u64,
     root_signature: ID3D12RootSignature,
     dummy_input: Input,
     dummy_buffer: Buffer,
+    /// One allocator and list, reset for each submission: every submission waits for the
+    /// GPU, so neither is in use when the next one starts.
+    commands: Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    /// Upload heap reused by `upload_into`; grows to the largest upload.
+    upload_heap: Option<Input>,
+    /// Captured frames on the GPU: the unpack kernel and the pitched copy of the texture.
+    unpack: Option<Kernel>,
+    pitched: Option<Buffer>,
 }
+
+/// How long a GPU load may take before it is reported as stuck rather than waited on forever.
+const LOAD_TIMEOUT_MS: u32 = 2000;
 
 /// Read-only data in the upload heap, bound at t0 or t1.
 pub struct Input {
@@ -130,6 +144,7 @@ impl Gpu {
             })
         }?;
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
+        let luid = unsafe { device.GetAdapterLuid() };
         let root_signature = shared_root_signature(&device)?;
         let dummy_input = create_input(&device, &[0; 256])?;
         let dummy_buffer = create_buffer(&device, 256)?;
@@ -139,12 +154,22 @@ impl Gpu {
             software,
             device,
             queue,
+            luid,
             fence,
             fence_value: 0,
             root_signature,
             dummy_input,
             dummy_buffer,
+            commands: None,
+            upload_heap: None,
+            unpack: None,
+            pitched: None,
         })
+    }
+
+    /// The device is Microsoft's software rasterizer.
+    pub(crate) fn software(&self) -> bool {
+        self.software
     }
 
     pub fn kernel(&self, dxil: &[u8]) -> Result<Kernel> {
@@ -208,58 +233,9 @@ impl Gpu {
         dispatches: &[Dispatch],
         finish: Finish,
     ) -> Result<()> {
-        let allocator: ID3D12CommandAllocator = unsafe {
-            self.device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-        }?;
-        let list: ID3D12GraphicsCommandList = unsafe {
-            self.device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-        }?;
+        let list = self.command_list()?;
+        self.record_dispatches(&list, dispatches)?;
         unsafe {
-            list.SetComputeRootSignature(&self.root_signature);
-            for dispatch in dispatches {
-                ensure!(
-                    dispatch.constants.len() <= MAX_CONSTANTS,
-                    "too many constants"
-                );
-                ensure!(dispatch.inputs.len() <= MAX_INPUTS, "too many inputs");
-                ensure!(dispatch.buffers.len() <= MAX_BUFFERS, "too many buffers");
-                list.SetPipelineState(&dispatch.kernel.pipeline);
-                let mut constants = [0u32; MAX_CONSTANTS];
-                constants[..dispatch.constants.len()].copy_from_slice(dispatch.constants);
-                list.SetComputeRoot32BitConstants(
-                    0,
-                    MAX_CONSTANTS as u32,
-                    constants.as_ptr().cast(),
-                    0,
-                );
-                for slot in 0..MAX_INPUTS {
-                    let input = dispatch
-                        .inputs
-                        .get(slot)
-                        .copied()
-                        .unwrap_or(&self.dummy_input);
-                    list.SetComputeRootShaderResourceView(
-                        1 + slot as u32,
-                        input.resource.GetGPUVirtualAddress(),
-                    );
-                }
-                for slot in 0..MAX_BUFFERS {
-                    let buffer = dispatch
-                        .buffers
-                        .get(slot)
-                        .copied()
-                        .unwrap_or(&self.dummy_buffer);
-                    list.SetComputeRootUnorderedAccessView(
-                        (1 + MAX_INPUTS + slot) as u32,
-                        buffer.resource.GetGPUVirtualAddress(),
-                    );
-                }
-                let [x, y, z] = dispatch.groups;
-                list.Dispatch(x, y, z);
-                list.ResourceBarrier(&[uav_barrier()]);
-            }
             // A buffer starts each submission in COMMON. If a dispatch here wrote it, it is now
             // UNORDERED_ACCESS and needs an explicit transition to be copied; if not, the copy
             // promotes it from COMMON implicitly and an explicit transition would be wrong.
@@ -378,15 +354,17 @@ impl Gpu {
         if data.is_empty() {
             return Ok(());
         }
-        let staging = create_input(&self.device, data)?;
-        let allocator: ID3D12CommandAllocator = unsafe {
-            self.device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-        }?;
-        let list: ID3D12GraphicsCommandList = unsafe {
-            self.device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-        }?;
+        if self
+            .upload_heap
+            .as_ref()
+            .is_none_or(|heap| heap.size < data.len() as u64)
+        {
+            self.upload_heap = Some(create_input(&self.device, data)?);
+        } else {
+            write_input(self.upload_heap.as_ref().unwrap(), data)?;
+        }
+        let list = self.command_list()?;
+        let staging = self.upload_heap.as_ref().unwrap();
         unsafe {
             // The buffer is in COMMON between submissions and is promoted to COPY_DEST implicitly.
             list.CopyBufferRegion(&buffer.resource, 0, &staging.resource, 0, data.len() as u64);
@@ -397,15 +375,230 @@ impl Gpu {
 
     /// Executes a closed command list and waits for it, one submission at a time on WARP.
     fn submit_and_wait(&mut self, list: &ID3D12GraphicsCommandList) -> Result<()> {
+        let _turn = self.warp_turn();
+        unsafe { self.queue.ExecuteCommandLists(&[Some(list.cast()?)]) };
+        self.wait_idle()
+    }
+
+    /// The reusable command list, reset and open. A list left open by an earlier error is
+    /// replaced rather than reset.
+    fn command_list(&mut self) -> Result<ID3D12GraphicsCommandList> {
+        if let Some((allocator, list)) = &self.commands {
+            let reset = unsafe { allocator.Reset().and_then(|()| list.Reset(allocator, None)) };
+            if reset.is_ok() {
+                return Ok(list.clone());
+            }
+        }
+        let allocator: ID3D12CommandAllocator = unsafe {
+            self.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }?;
+        let list: ID3D12GraphicsCommandList = unsafe {
+            self.device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }?;
+        self.commands = Some((allocator, list.clone()));
+        Ok(list)
+    }
+
+    /// Records every dispatch in order, with a UAV barrier after each.
+    fn record_dispatches(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        dispatches: &[Dispatch],
+    ) -> Result<()> {
+        unsafe {
+            list.SetComputeRootSignature(&self.root_signature);
+            for dispatch in dispatches {
+                ensure!(
+                    dispatch.constants.len() <= MAX_CONSTANTS,
+                    "too many constants"
+                );
+                ensure!(dispatch.inputs.len() <= MAX_INPUTS, "too many inputs");
+                ensure!(dispatch.buffers.len() <= MAX_BUFFERS, "too many buffers");
+                list.SetPipelineState(&dispatch.kernel.pipeline);
+                let mut constants = [0u32; MAX_CONSTANTS];
+                constants[..dispatch.constants.len()].copy_from_slice(dispatch.constants);
+                list.SetComputeRoot32BitConstants(
+                    0,
+                    MAX_CONSTANTS as u32,
+                    constants.as_ptr().cast(),
+                    0,
+                );
+                for slot in 0..MAX_INPUTS {
+                    let input = dispatch
+                        .inputs
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(&self.dummy_input);
+                    list.SetComputeRootShaderResourceView(
+                        1 + slot as u32,
+                        input.resource.GetGPUVirtualAddress(),
+                    );
+                }
+                for slot in 0..MAX_BUFFERS {
+                    let buffer = dispatch
+                        .buffers
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(&self.dummy_buffer);
+                    list.SetComputeRootUnorderedAccessView(
+                        (1 + MAX_INPUTS + slot) as u32,
+                        buffer.resource.GetGPUVirtualAddress(),
+                    );
+                }
+                let [x, y, z] = dispatch.groups;
+                list.Dispatch(x, y, z);
+                list.ResourceBarrier(&[uav_barrier()]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the unpack kernel and runs it once, so WARP compiles it now rather than
+    /// in the middle of a run.
+    pub(crate) fn prepare_unpack(&mut self) -> Result<()> {
+        if self.unpack.is_some() {
+            return Ok(());
+        }
+        let kernel = self.kernel(crate::shaders::UNPACK_BGRA)?;
+        let scratch = self.buffer(256)?;
+        self.run(&[Dispatch {
+            kernel: &kernel,
+            constants: &[1, 1, 1],
+            inputs: &[],
+            buffers: &[&scratch, &scratch],
+            groups: [1, 1, 1],
+        }])?;
+        self.unpack = Some(kernel);
+        Ok(())
+    }
+
+    /// Copies a BGRA8 texture that another device shares with this one into `output` as
+    /// tight RGBA8, alpha 255. The queue first waits for `ready` to reach its value, which
+    /// the other device signals once the texture is written. The texture is in COMMON and
+    /// is left there. Returns once the GPU is done; fails instead of hanging if it is not
+    /// done within two seconds.
+    pub(crate) fn load_bgra_texture(
+        &mut self,
+        ready: (&ID3D12Fence, u64),
+        texture: &ID3D12Resource,
+        (width, height): (u32, u32),
+        output: &Buffer,
+    ) -> Result<()> {
+        ensure!(width > 0 && height > 0, "empty frame");
+        let pitch = (width * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        let needed = u64::from(pitch) * u64::from(height);
+        ensure!(
+            u64::from(width) * u64::from(height) * 4 <= output.size,
+            "a {width}x{height} frame does not fit a {}-byte buffer",
+            output.size
+        );
+        self.prepare_unpack()?;
+        if self.pitched.as_ref().is_none_or(|b| b.size < needed) {
+            self.pitched = Some(self.buffer(needed)?);
+        }
+        let list = self.command_list()?;
+        let pitched = self.pitched.as_ref().unwrap();
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                texture,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: borrow_com(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            // The pitched buffer is in COMMON and is promoted to COPY_DEST by the copy.
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: borrow_com(&pitched.resource),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            Width: width,
+                            Height: height,
+                            Depth: 1,
+                            RowPitch: pitch,
+                        },
+                    },
+                },
+            };
+            let area = D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: width,
+                bottom: height,
+                back: 1,
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&area));
+            list.ResourceBarrier(&[
+                transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+                transition(
+                    &pitched.resource,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ),
+            ]);
+        }
+        self.record_dispatches(
+            &list,
+            &[Dispatch {
+                kernel: self.unpack.as_ref().unwrap(),
+                constants: &[width, height, pitch / 4],
+                inputs: &[],
+                buffers: &[output, pitched],
+                groups: [width.div_ceil(8), height.div_ceil(8), 1],
+            }],
+        )?;
+        unsafe { list.Close() }?;
+
+        let _turn = self.warp_turn();
+        unsafe {
+            self.queue.Wait(ready.0, ready.1)?;
+            self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+        }
+        self.fence_value += 1;
+        unsafe {
+            self.queue.Signal(&self.fence, self.fence_value)?;
+            let event = CreateEventW(None, false, false, windows::core::PCWSTR::null())?;
+            let waited = self
+                .fence
+                .SetEventOnCompletion(self.fence_value, event)
+                .map(|()| WaitForSingleObject(event, LOAD_TIMEOUT_MS));
+            let _ = CloseHandle(event);
+            if waited? != WAIT_OBJECT_0 {
+                bail!(
+                    "the GPU did not finish loading a captured frame within {LOAD_TIMEOUT_MS} ms"
+                );
+            }
+        }
+        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+            bail!("GPU device removed: {reason}");
+        }
+        Ok(())
+    }
+
+    /// On WARP, the process-wide turn for a submission (see [`WARP_SUBMISSIONS`]).
+    fn warp_turn(&self) -> Option<MutexGuard<'static, ()>> {
         // The guard only orders submissions; a panic elsewhere while it was held leaves
         // nothing to repair, so a poisoned lock is still usable.
-        let _turn: Option<MutexGuard<()>> = self.software.then(|| {
+        self.software.then(|| {
             WARP_SUBMISSIONS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-        });
-        unsafe { self.queue.ExecuteCommandLists(&[Some(list.cast()?)]) };
-        self.wait_idle()
+        })
     }
 
     fn wait_idle(&mut self) -> Result<()> {
@@ -499,13 +692,26 @@ fn create_input(device: &ID3D12Device, data: &[u8]) -> Result<Input> {
         D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_GENERIC_READ,
     )?;
+    let input = Input { resource, size };
+    write_input(&input, data)?;
+    Ok(input)
+}
+
+/// Writes `data` at the start of an upload-heap input. The GPU must not be reading it.
+fn write_input(input: &Input, data: &[u8]) -> Result<()> {
+    ensure!(
+        data.len() as u64 <= input.size,
+        "data larger than the input"
+    );
     unsafe {
         let mut mapped = std::ptr::null_mut();
-        resource.Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped))?;
+        input
+            .resource
+            .Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped))?;
         std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.cast::<u8>(), data.len());
-        resource.Unmap(0, None);
+        input.resource.Unmap(0, None);
     }
-    Ok(Input { resource, size })
+    Ok(())
 }
 
 fn create_buffer(device: &ID3D12Device, size: u64) -> Result<Buffer> {
@@ -701,5 +907,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(read, data);
+    }
+    #[test]
+    fn unpack_turns_pitched_bgra_into_tight_opaque_rgba() {
+        let mut gpu = Gpu::new(AdapterChoice::Warp).unwrap();
+        let kernel = gpu.kernel(crate::shaders::UNPACK_BGRA).unwrap();
+        // 13 pixels wide, rows 16 words apart: the last three words of each row are padding.
+        let (width, height, pitch) = (13u32, 5u32, 16u32);
+        let pitched: Vec<u8> = (0..pitch * height)
+            .flat_map(|i| [i as u8, (i * 5) as u8, (200 - i) as u8, 7])
+            .collect();
+        let source = gpu.upload(&pitched).unwrap();
+        let output = gpu.buffer(u64::from(width * height * 4)).unwrap();
+        let read = gpu
+            .run_and_read(
+                &[Dispatch {
+                    kernel: &kernel,
+                    constants: &[width, height, pitch],
+                    inputs: &[],
+                    buffers: &[&output, &source],
+                    groups: [width.div_ceil(8), height.div_ceil(8), 1],
+                }],
+                &output,
+            )
+            .unwrap();
+        let expected: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).map(move |x| y * pitch + x))
+            .flat_map(|i| [(200 - i) as u8, (i * 5) as u8, i as u8, 255])
+            .collect();
+        assert_eq!(read, expected);
     }
 }

@@ -7,6 +7,10 @@
 //!   display refresh instead, for video (see `media.rs`).
 //! - `threescale demo [--fps N]` opens a window with a moving test pattern at a fixed rate.
 //! - `threescale` with no arguments (or `threescale gui`) opens the window (see `gui.rs`).
+//!
+//! Scaling runs keep captured frames on the GPU when the adapter can share them; set
+//! `THREESCALE_CPU_CAPTURE=1` to send them through the CPU instead. The report's
+//! "capture to GPU" line says which way frames went and what it cost.
 
 #[cfg(windows)]
 mod demo;
@@ -98,7 +102,9 @@ fn capture(args: &[String]) -> anyhow::Result<()> {
     check_timestamps(&captured)?;
     let mut log = String::from("frame,system_time_100ns,delta_ms\n");
     for (i, frame) in captured.iter().enumerate() {
-        frame.image.save_png(&out.join(format!("{i:04}.png")))?;
+        frame
+            .to_image()?
+            .save_png(&out.join(format!("{i:04}.png")))?;
         let delta = i
             .checked_sub(1)
             .map(|p| (frame.system_time - captured[p].system_time) as f64 / 10_000.0)
