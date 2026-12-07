@@ -21,6 +21,7 @@ enum Language {
 const SHADERS: &[(&str, &str, Language)] = &[
     ("common/test_pattern.hlsl", "cs_6_0", STRICT),
     ("common/copy.hlsl", "cs_6_0", STRICT),
+    ("common/unpack_bgra.hlsl", "cs_6_0", STRICT),
     ("framegen/luma.hlsl", "cs_6_0", STRICT),
     ("framegen/downsample.hlsl", "cs_6_0", STRICT),
     ("framegen/flow_match.hlsl", "cs_6_0", STRICT),

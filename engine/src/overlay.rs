@@ -410,7 +410,7 @@ mod tests {
                 .unwrap();
             pump_messages();
             if let Some(shot) = capture.next_frame(Duration::from_millis(50)).unwrap() {
-                let image = &shot.image;
+                let image = &shot.to_image().unwrap();
                 let at = |x: u32, y: u32| {
                     let (x, y) = (origin.0 + x, origin.1 + y);
                     let i = ((y * image.width + x) * 4) as usize;

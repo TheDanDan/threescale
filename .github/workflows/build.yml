@@ -18,6 +18,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+        env:
+          # WARP shares textures and fences: the GPU capture test must not fall back.
+          THREESCALE_EXPECT_GPU_CAPTURE: "1"
       - name: GPU concurrency stress, each scenario five times
         shell: pwsh
         run: |
@@ -50,6 +53,25 @@ jobs:
           if ($code -ne 0) { Write-Error "media mode exited with $code"; exit 1 }
           $text = $lines -join "`n"
           if ($text -notmatch '(\d+) blended' -or [int]$Matches[1] -eq 0) { Write-Error "media mode blended no frames"; exit 1 }
+          if ($text -notmatch 'capture: on the GPU') { Write-Error "capture fell back to the CPU"; exit 1 }
+      - name: Capture cost, GPU path against CPU path (WARP)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $exe = "target\release\threescale.exe"
+          $demo = Start-Process -FilePath $exe -ArgumentList "demo","--fps","30","--seconds","40" -PassThru
+          Start-Sleep -Seconds 3
+          foreach ($cpu in "0", "1") {
+            $env:THREESCALE_CPU_CAPTURE = $cpu
+            $lines = & $exe scale --window "ThreeScale demo" --framegen 1 --seconds 6 --warp --scaler bilinear 2>&1
+            $code = $LASTEXITCODE
+            $lines | Where-Object { $_ -match 'capture' } | ForEach-Object { Write-Host $_ }
+            if ($code -ne 0) { Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue; Write-Error "scale exited with $code"; exit 1 }
+            $want = if ($cpu -eq "1") { 'capture to GPU: .*through the CPU \(THREESCALE_CPU_CAPTURE=1\)' } else { 'capture to GPU: .*on the GPU' }
+            if (($lines -join "`n") -notmatch $want) { Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue; Write-Error "expected a report matching $want"; exit 1 }
+          }
+          $env:THREESCALE_CPU_CAPTURE = $null
+          Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue
       - name: GUI smoke test on the demo source (WARP)
         timeout-minutes: 5
         shell: pwsh

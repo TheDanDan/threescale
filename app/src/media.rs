@@ -46,7 +46,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
     } = session;
     let mut gpu = Gpu::new(adapter)?;
     let mut overlay = Overlay::over_monitor_of_paced(&gpu, window)?;
-    let mut capture = WindowCapture::new(window)?;
+    let mut capture = WindowCapture::for_gpu(window, &mut gpu)?;
     let mut flow = Flow::new(&gpu)?;
     let nominal = refresh_period().unwrap_or(TICKS_PER_SECOND / 60);
     let mut nominal = nominal;
@@ -61,6 +61,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         TICKS_PER_SECOND as f64 / nominal as f64,
         gpu.adapter_name
     ));
+    log(format!("capture: {}", capture.path()));
 
     let mut frames: Option<Frames> = None;
     let started = Instant::now();
@@ -73,6 +74,8 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
     let mut reported_delay_ms: Option<f64> = None;
     let mut displayed: Vec<(u32, i64)> = Vec::new();
     let mut pair_ms = Vec::new();
+    // From a frame's arrival until it is in GPU memory: the capture's own cost.
+    let mut load_ms = Vec::new();
     // The swap chain signals once per present; only wait when the last pass presented.
     let mut presented = false;
     while seconds.is_none_or(|limit| started.elapsed().as_secs_f64() < limit) {
@@ -93,12 +96,17 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
 
         // Take every frame the capture has, oldest first.
         while let Some(frame) = capture.next_frame(Duration::ZERO)? {
-            let size = (frame.image.width, frame.image.height);
+            if let Some(notice) = capture.take_notice() {
+                log(notice);
+                // The cost report is for the path in use at the end.
+                load_ms.clear();
+            }
+            let size = (frame.width, frame.height);
             if size.0 == 0 || size.1 == 0 {
                 continue;
             }
             if frames.as_ref().is_none_or(|f| f.size != size) {
-                let bytes = frame.image.pixels.len() as u64;
+                let bytes = frame.bytes();
                 frames = Some(Frames {
                     size,
                     slots: (0..SLOTS)
@@ -131,7 +139,8 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
             }
             let slot = timeline.claim();
             let buffers = frames.as_ref().unwrap();
-            gpu.upload_into(&buffers.slots[slot], &frame.image.pixels)?;
+            capture.load(&frame, &mut gpu, &buffers.slots[slot])?;
+            load_ms.push((now_100ns() - frame.arrived) as f64 / 10_000.0);
             if timeline.push(slot, admit).is_some() {
                 let period = clock.period().unwrap_or(0.0);
                 log(format!(
@@ -289,5 +298,6 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         flow_scale.divisor(),
         pair_ms.get(pair_ms.len() / 2).copied().unwrap_or(f64::NAN),
     ));
+    crate::session::report_load(&load_ms, capture.path(), log);
     Ok(())
 }

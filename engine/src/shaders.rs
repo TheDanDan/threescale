@@ -6,6 +6,7 @@ macro_rules! shader {
 
 pub const TEST_PATTERN: &[u8] = shader!("common/test_pattern");
 pub const COPY: &[u8] = shader!("common/copy");
+pub const UNPACK_BGRA: &[u8] = shader!("common/unpack_bgra");
 pub const LUMA: &[u8] = shader!("framegen/luma");
 pub const DOWNSAMPLE: &[u8] = shader!("framegen/downsample");
 pub const FLOW_MATCH: &[u8] = shader!("framegen/flow_match");
