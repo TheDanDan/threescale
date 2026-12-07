@@ -23,36 +23,43 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
-    COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleBitmap, CreateCompatibleDC,
-    CreateFontIndirectW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawFocusRect, DrawTextW, Ellipse, EndPaint, FillRect, GetDC, GetDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
+    COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontIndirectW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
+    DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC, GetDIBits,
     GetMonitorInfoW, GetStockObject, GetSysColor, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
-    LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, NULL_PEN, PAINTSTRUCT,
-    PS_SOLID, Polygon, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
-    RedrawWindow, ReleaseDC, RoundRect, SRCCOPY, SYS_COLOR_INDEX, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, NULL_BRUSH, NULL_PEN,
+    PAINTSTRUCT, PS_DOT, PS_INSIDEFRAME, Polygon, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
+    RDW_INVALIDATE, RDW_UPDATENOW, Rectangle, RedrawWindow, ReleaseDC, RoundRect, SRCCOPY,
+    SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::System::Console::{GetConsoleWindow, SetConsoleCtrlHandler};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW, NotifyWinEvent};
+use windows::Win32::System::Variant::{VARIANT, VT_I4};
+use windows::Win32::UI::Accessibility::{
+    CAccPropServices, HCF_HIGHCONTRASTON, HIGHCONTRASTW, IAccPropServices,
+    LiveSetting_Property_GUID, NotifyWinEvent, Polite,
+};
 use windows::Win32::UI::Controls::{
-    BST_CHECKED, CB_SETCUEBANNER, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT,
-    CDIS_SELECTED, CDIS_SHOWKEYBOARDCUES, CDRF_SKIPDEFAULT, EM_SCROLLCARET, EM_SETSEL,
-    ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NM_CUSTOMDRAW, NMCUSTOMDRAW,
-    NMCUSTOMDRAW_DRAW_STATE_FLAGS, NMHDR, SetWindowTheme,
+    BST_CHECKED, CB_SETCUEBANNER, CDDS_PREERASE, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS,
+    CDIS_HOT, CDIS_SELECTED, CDIS_SHOWKEYBOARDCUES, CDRF_SKIPDEFAULT, COMBOBOXINFO, EM_SCROLLCARET,
+    EM_SETSEL, GetComboBoxInfo, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    NM_CUSTOMDRAW, NMCUSTOMDRAW, NMCUSTOMDRAW_DRAW_STATE_FLAGS, NMHDR, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext, SystemParametersInfoForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, IsWindowEnabled, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-    SetFocus, UnregisterHotKey, VK_F11,
+    EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    RegisterHotKey, SetFocus, UnregisterHotKey, VK_F11,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
@@ -75,19 +82,28 @@ const HOTKEY: i32 = 1;
 const WM_EVENTS: u32 = WM_APP + 1;
 /// The smoke driver posts this with the step number in WPARAM.
 const WM_SMOKE: u32 = WM_APP + 2;
+/// Posted when a DPI change arrived while the app state was busy: lay out again.
+const WM_RELAYOUT: u32 = WM_APP + 3;
 const TITLE: &str = "ThreeScale";
 const SHORTCUT: &str = "Ctrl+Shift+F11";
 
 /// The client area at 96 DPI, with the log hidden and shown.
 const WIDTH: i32 = 480;
-const HEIGHT: i32 = 462;
-const HEIGHT_WITH_LOG: i32 = 652;
-/// The status dot, left of the status line, at 96 DPI.
+const HEIGHT: i32 = 474;
+const HEIGHT_WITH_LOG: i32 = 664;
+/// The status dot, left of the first line of the status, at 96 DPI.
 const DOT: Rect96 = Rect96 {
     x: 22,
-    y: 432,
+    y: 430,
     w: 8,
     h: 8,
+};
+/// The log, at 96 DPI; the window paints its frame.
+const LOG: Rect96 = Rect96 {
+    x: 21,
+    y: 499,
+    w: 438,
+    h: 148,
 };
 
 enum Event {
@@ -148,6 +164,12 @@ struct App {
     /// Whether the current run ended because its window closed.
     window_closed: bool,
     log_shown: bool,
+    /// Whether the person chose to show the log; an error opens it without changing this.
+    log_chosen: bool,
+    /// The run bar's hint, hidden while the shortcut is not ours.
+    hint: HWND,
+    /// Gives the status line a live region, so screen readers announce it.
+    accessibility: Option<IAccPropServices>,
     /// Forces dark (true) or light (false), for the smoke screenshots.
     theme_override: Option<bool>,
     status_text: String,
@@ -191,6 +213,8 @@ struct Look {
     hint: HWND,
     status: HWND,
     log_view: HWND,
+    /// Whether the log is shown, for its painted frame.
+    log_shown: bool,
 }
 
 impl Default for Look {
@@ -209,6 +233,7 @@ impl Default for Look {
             hint: HWND::default(),
             status: HWND::default(),
             log_view: HWND::default(),
+            log_shown: false,
         }
     }
 }
@@ -224,6 +249,11 @@ thread_local! {
 }
 
 static GUI_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    /// The control that had focus when the window was deactivated.
+    static LAST_FOCUS: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
 
 unsafe extern "system" fn on_console_event(_event: u32) -> BOOL {
     let window = GUI_WINDOW.load(Ordering::SeqCst);
@@ -278,10 +308,15 @@ pub fn run(args: &[String]) -> Result<i32> {
     unsafe {
         // Before any window exists, or the GUI is created at system DPI and blurs.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // For the status line's live region. Best effort: without it the status still shows.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_STANDARD_CLASSES,
         });
+    }
+    if smoke.is_some() {
+        crash_report();
     }
     let window = create_main_window()?;
     let (sender, events) = channel();
@@ -319,6 +354,9 @@ pub fn run(args: &[String]) -> Result<i32> {
         delay_ms: None,
         window_closed: false,
         log_shown: false,
+        log_chosen: false,
+        hint: HWND::default(),
+        accessibility: None,
         theme_override: None,
         status_text: String::new(),
     };
@@ -336,15 +374,11 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
     .is_ok();
     app.hotkey = registered;
-    app.push_log(if registered {
-        format!(
-            "Pick a window and a mode, then press Start or {SHORTCUT}. A run covers the screen the window is on: press {SHORTCUT} again to stop."
-        )
-    } else {
-        format!(
+    if !registered {
+        app.push_log(format!(
             "{SHORTCUT} is taken by another app. A run covers the screen and {SHORTCUT} is the way to stop it, so Start stays off until that app lets it go."
-        )
-    });
+        ));
+    }
     app.refresh_status();
     // From a terminal, Ctrl+C closes the window the normal way: the run stops and reports.
     GUI_WINDOW.store(window.0 as isize, Ordering::SeqCst);
@@ -438,10 +472,19 @@ impl App {
             app.controls.push((control, rect, role));
             Ok(control)
         };
-        // SS_NOPREFIX: window titles can hold "&". SS_ENDELLIPSIS: long text is cut, not wrapped.
-        const PLAIN: u32 = 0x0080 | 0x4000;
+        // SS_NOPREFIX: window titles can hold "&".
+        const PLAIN: u32 = 0x0080;
+        // WS_GROUP ends the radio group before the Scaler label.
         let label = |app: &mut App, text: &str, rect| {
-            add(app, w!("STATIC"), text, 0, -1, rect, FontRole::Strong)
+            add(
+                app,
+                w!("STATIC"),
+                text,
+                WS_GROUP.0,
+                -1,
+                rect,
+                FontRole::Strong,
+            )
         };
         let tab = WS_TABSTOP.0;
 
@@ -502,7 +545,7 @@ impl App {
             r96(20, 328, 440, 56),
             FontRole::Body,
         )?;
-        let hint = add(
+        self.hint = add(
             self,
             w!("STATIC"),
             &format!("Or press {SHORTCUT} in any app, and again to stop."),
@@ -517,7 +560,8 @@ impl App {
             "",
             PLAIN,
             -1,
-            r96(38, 426, 334, 20),
+            // Two lines: the status can be a sentence and an instruction.
+            r96(38, 424, 334, 38),
             FontRole::Body,
         )?;
         self.show_log = add(
@@ -526,11 +570,11 @@ impl App {
             "Show &log",
             BS_PUSHBUTTON as u32 | tab,
             ID_SHOW_LOG,
-            r96(380, 423, 80, 26),
+            r96(380, 422, 80, 26),
             FontRole::Body,
         )?;
         // Right before the log, so screen readers name the log after it.
-        self.log_label = label(self, "Details", r96(20, 462, 440, 20))?;
+        self.log_label = label(self, "Details", r96(20, 474, 440, 20))?;
         self.log_view = add(
             self,
             w!("EDIT"),
@@ -538,10 +582,9 @@ impl App {
             // Want-return, so Enter in the log does not press Start.
             (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
                 | WS_VSCROLL.0
-                | WS_BORDER.0
                 | tab,
             ID_LOG,
-            r96(20, 486, 440, 150),
+            LOG,
             FontRole::Body,
         )?;
         for control in [self.log_label, self.log_view] {
@@ -557,11 +600,12 @@ impl App {
                 HSTRING::from(label).as_ptr() as isize,
             );
         }
+        self.accessibility = live_region(self.status);
         let cue = HSTRING::from("Choose a window...");
         send(self.windows_list, CB_SETCUEBANNER, 0, cue.as_ptr() as isize);
         LOOK.with(|cell| {
             let mut look = cell.borrow_mut();
-            look.hint = hint;
+            look.hint = self.hint;
             look.status = self.status;
             look.log_view = self.log_view;
         });
@@ -655,6 +699,20 @@ impl App {
                 self.dpi,
             );
             let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            if IsIconic(self.window).as_bool() {
+                // Minimized: change the size it will restore to.
+                let mut placement = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(self.window, &mut placement).is_ok() {
+                    let normal = &mut placement.rcNormalPosition;
+                    normal.right = normal.left + width;
+                    normal.bottom = normal.top + height;
+                    let _ = SetWindowPlacement(self.window, &placement);
+                }
+                return;
+            }
             let mut now = RECT::default();
             let _ = GetWindowRect(self.window, &mut now);
             let mut top = now.top;
@@ -701,12 +759,18 @@ impl App {
         delete_objects(&old);
         unsafe {
             let value = BOOL::from(dark);
-            let _ = DwmSetWindowAttribute(
-                self.window,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &value as *const BOOL as *const _,
-                size_of::<BOOL>() as u32,
-            );
+            let set = |attribute| {
+                DwmSetWindowAttribute(
+                    self.window,
+                    attribute,
+                    &value as *const BOOL as *const _,
+                    size_of::<BOOL>() as u32,
+                )
+            };
+            // 19 before Windows 10 20H1.
+            if set(DWMWA_USE_IMMERSIVE_DARK_MODE).is_err() {
+                let _ = set(windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(19));
+            }
             // Windows' own dark themes for the standard controls. Without them (older
             // Windows) the controls stay light and still work. Null restores the default.
             let (combo, other) = if dark {
@@ -716,6 +780,14 @@ impl App {
             };
             for control in [self.windows_list, self.scalers] {
                 let _ = SetWindowTheme(control, combo, PCWSTR::null());
+                // The drop-down list is a window of its own, with its own scrollbar.
+                let mut info = COMBOBOXINFO {
+                    cbSize: size_of::<COMBOBOXINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetComboBoxInfo(control, &mut info).is_ok() {
+                    let _ = SetWindowTheme(info.hwndList, other, PCWSTR::null());
+                }
             }
             for control in [self.refresh, self.show_log, self.log_view] {
                 let _ = SetWindowTheme(control, other, PCWSTR::null());
@@ -739,6 +811,7 @@ impl App {
             send(*radio, BM_SETCHECK, state as usize, 0);
         }
         send(self.scalers, CB_SETCURSEL, settings.scaler, 0);
+        self.log_chosen = settings.log;
         self.set_log_shown(settings.log);
     }
 
@@ -752,7 +825,7 @@ impl App {
         Settings {
             mode,
             scaler,
-            log: self.log_shown,
+            log: self.log_chosen,
         }
     }
 
@@ -761,6 +834,7 @@ impl App {
             return;
         }
         self.log_shown = shown;
+        LOOK.with(|cell| cell.borrow_mut().log_shown = shown);
         let show = if shown { SW_SHOW } else { SW_HIDE };
         unsafe {
             if !shown && GetFocus() == self.log_view {
@@ -803,7 +877,11 @@ impl App {
             keep.unwrap_or(usize::MAX),
             0,
         );
-        self.refresh_status();
+        if self.selected_window().map(|s| s.0) != previous.map(|p| p.0) {
+            self.selection_changed();
+        } else {
+            self.refresh_status();
+        }
     }
 
     fn selected_window(&self) -> Option<(isize, String)> {
@@ -855,6 +933,9 @@ impl App {
             look.detail = detail;
         });
         unsafe {
+            // The hint names the shortcut, which is wrong while another app holds it.
+            let hint = if self.hotkey { SW_SHOW } else { SW_HIDE };
+            let _ = ShowWindow(self.hint, hint);
             if !enabled && GetFocus() == self.start {
                 // Disabling the focused control would leave the keyboard nowhere.
                 let _ = SetFocus(Some(self.show_log));
@@ -911,7 +992,7 @@ impl App {
         }
     }
 
-    /// A new selection: the last run's ending no longer applies.
+    /// A new window selected: the last run's ending no longer applies.
     fn selection_changed(&mut self) {
         if matches!(self.phase, Phase::Idle(_)) {
             self.phase = Phase::Idle(None);
@@ -986,6 +1067,9 @@ impl App {
         }
         if !self.start_run() && shortcut {
             unsafe {
+                if IsIconic(self.window).as_bool() {
+                    let _ = ShowWindow(self.window, SW_RESTORE);
+                }
                 let _ = SetForegroundWindow(self.window);
             }
         }
@@ -993,10 +1077,17 @@ impl App {
 
     /// The choices cannot change during a run: they would not apply to it.
     fn set_choices_enabled(&self, enabled: bool) {
-        for control in [self.windows_list, self.scalers, self.refresh]
+        let choices: Vec<HWND> = [self.windows_list, self.scalers, self.refresh]
             .into_iter()
             .chain(self.modes)
-        {
+            .collect();
+        if !enabled && choices.contains(&unsafe { GetFocus() }) {
+            // Disabling the focused control would leave the keyboard nowhere: Stop is next.
+            unsafe {
+                let _ = SetFocus(Some(self.start));
+            }
+        }
+        for control in choices {
             unsafe {
                 let _ = EnableWindow(control, enabled);
             }
@@ -1024,6 +1115,7 @@ impl App {
                 "{title:?} has closed. Press Refresh to list the windows again."
             ));
             self.phase = Phase::Idle(Some(Ended::WindowClosed));
+            self.delay_ms = None;
             self.refresh_status();
             return false;
         }
@@ -1072,7 +1164,11 @@ impl App {
         self.delay_ms = None;
         self.window_closed = false;
         self.set_choices_enabled(false);
-        self.push_log(format!("Starting: {}", settings.mode.label()));
+        self.push_log(format!(
+            "Starting {} with {}",
+            settings.mode.title(),
+            SCALERS[settings.scaler.min(SCALERS.len() - 1)].1
+        ));
         self.refresh_status();
         true
     }
@@ -1115,7 +1211,8 @@ impl App {
                         Err(error) => {
                             self.saw_error = true;
                             self.push_log(format!("Error: {error}"));
-                            // The status has the first line; the log has the rest.
+                            // The status has the first line; the log has the rest. This is
+                            // not the person's choice, so it is not saved.
                             self.set_log_shown(true);
                             Ended::Failed(error)
                         }
@@ -1124,7 +1221,13 @@ impl App {
                     self.set_choices_enabled(true);
                     self.refresh_status();
                     unsafe {
-                        let _ = SetFocus(Some(self.start));
+                        // Only in the foreground: SetFocus would activate the window from
+                        // behind a game.
+                        if GetActiveWindow() == self.window
+                            && (GetFocus() == self.show_log || GetFocus().is_invalid())
+                        {
+                            let _ = SetFocus(Some(self.start));
+                        }
                     }
                     if let Some(smoke) = self.smoke.as_mut() {
                         let blended = self
@@ -1216,6 +1319,59 @@ impl App {
     }
 }
 
+/// TEMPORARY (PR 17 diagnosis): on a fatal exception in a smoke run, print where it was.
+fn crash_report() {
+    use windows::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_POINTERS,
+    };
+    unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let record = unsafe { &*(*info).ExceptionRecord };
+        let code = record.ExceptionCode.0 as u32;
+        // Access violation, stack overflow, illegal instruction, heap corruption.
+        if matches!(
+            code,
+            0xC0000005 | 0xC00000FD | 0xC000001D | 0xC0000374 | 0xC0000409
+        ) {
+            let base = unsafe { GetModuleHandleW(None) }.map_or(0, |m| m.0 as usize);
+            eprintln!(
+                "crash: code {code:#X} at {:p} (exe base {base:#X}), info {:X?}",
+                record.ExceptionAddress,
+                &record.ExceptionInformation[..record.NumberParameters.min(4) as usize]
+            );
+            if code != 0xC00000FD {
+                eprintln!("{}", std::backtrace::Backtrace::force_capture());
+            }
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+    unsafe {
+        AddVectoredExceptionHandler(1, Some(handler));
+    }
+}
+
+/// Makes `status` a polite live region, so screen readers announce its changes. Best
+/// effort: `None` if COM is not available.
+fn live_region(status: HWND) -> Option<IAccPropServices> {
+    unsafe {
+        let services: IAccPropServices =
+            CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut value = VARIANT::default();
+        let inner = &mut *value.Anonymous.Anonymous;
+        inner.vt = VT_I4;
+        inner.Anonymous.lVal = Polite.0;
+        services
+            .SetHwndProp(
+                status,
+                OBJID_CLIENT.0 as u32,
+                CHILDID_SELF,
+                LiveSetting_Property_GUID,
+                &value,
+            )
+            .ok()?;
+        Some(services)
+    }
+}
+
 /// What a run on `handle` will do: its size and the size of the screen it will fill.
 fn target_size(handle: isize) -> String {
     let window = HWND(handle as _);
@@ -1282,6 +1438,7 @@ fn system_palette() -> Palette {
         accent: system_color(COLOR_HIGHLIGHT),
         on_accent: system_color(COLOR_HIGHLIGHTTEXT),
         error: text,
+        disabled: system_color(COLOR_GRAYTEXT),
     }
 }
 
@@ -1428,21 +1585,20 @@ impl Buffer {
 fn round_rect(dc: HDC, rect: RECT, radius: i32, fill: u32, border: Option<(u32, i32)>) {
     unsafe {
         let brush = CreateSolidBrush(colorref(fill));
-        let (pen, inset) = match border {
-            Some((colour, width)) => (
-                CreatePen(PS_SOLID, width, colorref(colour)).into(),
-                width / 2,
-            ),
-            None => (GetStockObject(NULL_PEN), 0),
+        // An inside-frame pen keeps every edge of the border inside `rect`. A null pen
+        // fills one pixel short on the right and bottom, so that rectangle grows by one.
+        let (pen, grow) = match border {
+            Some((colour, width)) => (CreatePen(PS_INSIDEFRAME, width, colorref(colour)).into(), 0),
+            None => (GetStockObject(NULL_PEN), 1),
         };
         let old_brush = SelectObject(dc, brush.into());
         let old_pen = SelectObject(dc, pen);
         let _ = RoundRect(
             dc,
-            rect.left + inset,
-            rect.top + inset,
-            rect.right - inset + 1,
-            rect.bottom - inset + 1,
+            rect.left,
+            rect.top,
+            rect.right + grow,
+            rect.bottom + grow,
             radius * 2,
             radius * 2,
         );
@@ -1458,19 +1614,22 @@ fn round_rect(dc: HDC, rect: RECT, radius: i32, fill: u32, border: Option<(u32, 
 fn ellipse(dc: HDC, rect: RECT, fill: Option<u32>, border: Option<(u32, i32)>) {
     unsafe {
         let brush = fill.map(|c| CreateSolidBrush(colorref(c)));
-        let pen: HGDIOBJ = match border {
-            Some((colour, width)) => CreatePen(PS_SOLID, width, colorref(colour)).into(),
-            None => GetStockObject(NULL_PEN),
+        let (pen, grow): (HGDIOBJ, i32) = match border {
+            Some((colour, width)) => (CreatePen(PS_INSIDEFRAME, width, colorref(colour)).into(), 0),
+            None => (GetStockObject(NULL_PEN), 1),
         };
         let old_brush = SelectObject(
             dc,
-            brush.map_or_else(
-                || GetStockObject(windows::Win32::Graphics::Gdi::NULL_BRUSH),
-                Into::into,
-            ),
+            brush.map_or_else(|| GetStockObject(NULL_BRUSH), Into::into),
         );
         let old_pen = SelectObject(dc, pen);
-        let _ = Ellipse(dc, rect.left, rect.top, rect.right, rect.bottom);
+        let _ = Ellipse(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right + grow,
+            rect.bottom + grow,
+        );
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
         if let Some(brush) = brush {
@@ -1483,6 +1642,9 @@ fn ellipse(dc: HDC, rect: RECT, fill: Option<u32>, border: Option<(u32, i32)>) {
 }
 
 fn text(dc: HDC, font: HFONT, colour: u32, text: &str, mut rect: RECT, align: u32) {
+    if text.is_empty() {
+        return;
+    }
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     unsafe {
         let old = SelectObject(dc, font.into());
@@ -1506,11 +1668,17 @@ fn inset(rect: RECT, by: i32) -> RECT {
     }
 }
 
+/// A dotted keyboard-focus ring in `colour` (DrawFocusRect inverts, which can vanish on
+/// these fills).
 fn focus_ring(dc: HDC, rect: RECT, colour: u32) {
     unsafe {
-        SetTextColor(dc, colorref(colour));
-        SetBkColor(dc, colorref(0));
-        let _ = DrawFocusRect(dc, &rect);
+        let pen = CreatePen(PS_DOT, 1, colorref(colour));
+        let old_pen = SelectObject(dc, pen.into());
+        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let _ = Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        let _ = DeleteObject(pen.into());
     }
 }
 
@@ -1534,7 +1702,7 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
     unsafe {
         FillRect(dc, &all, look.bg);
     }
-    let accent = if disabled { p.muted } else { p.accent };
+    let accent = if disabled { p.disabled } else { p.accent };
     let border = if checked {
         (accent, s(2))
     } else if has(CDIS_HOT) && !disabled {
@@ -1557,7 +1725,7 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
         ellipse(dc, inset(ring, s(4)), Some(accent), None);
     }
     let left = s(44);
-    let title_colour = if disabled { p.muted } else { p.text };
+    let title_colour = if disabled { p.disabled } else { p.text };
     text(
         dc,
         look.strong,
@@ -1574,7 +1742,7 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
     text(
         dc,
         look.body,
-        p.muted,
+        if disabled { p.disabled } else { p.muted },
         mode.description(),
         RECT {
             left,
@@ -1623,7 +1791,9 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
             p.accent,
             p.muted,
         ),
-        RunState::Start | RunState::Stopping => (p.surface, Some((p.line, s(1))), p.muted, p.muted),
+        RunState::Start | RunState::Stopping => {
+            (p.surface, Some((p.line, s(1))), p.disabled, p.disabled)
+        }
     };
     round_rect(dc, all, s(8), fill, border);
     // Pressed: the content moves down a pixel.
@@ -1748,6 +1918,16 @@ fn paint_window(window: HWND) {
             Some(colour),
             None,
         );
+        if look.log_shown {
+            // A one-pixel frame in `line` around the log, just outside it.
+            let frame = RECT {
+                left: s(LOG.x) - 1,
+                top: s(LOG.y) - 1,
+                right: s(LOG.x + LOG.w) + 1,
+                bottom: s(LOG.y + LOG.h) + 1,
+            };
+            round_rect(buffer.dc, frame, 0, p.surface, Some((p.line, 1)));
+        }
         buffer.finish(dc, 0, 0);
     });
     unsafe {
@@ -1795,6 +1975,10 @@ fn custom_draw(draw: &NMCUSTOMDRAW) -> Option<LRESULT> {
     let card = (ID_MODE..ID_MODE + Mode::ALL.len() as i32).contains(&id);
     if id != ID_START && !card {
         return None;
+    }
+    if draw.dwDrawStage == CDDS_PREERASE {
+        // Everything is painted at prepaint; no erase in the face colour first.
+        return Some(LRESULT(CDRF_SKIPDEFAULT as isize));
     }
     if draw.dwDrawStage != CDDS_PREPAINT {
         return None;
@@ -1859,10 +2043,42 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (w.0 & 0xFFFF) as u32 != WA_INACTIVE {
-                with_app(App::activated);
+            if (w.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                // Remember which control had focus, to give it back on return.
+                let focus = unsafe { GetFocus() };
+                if !focus.is_invalid() && unsafe { IsChild(window, focus) }.as_bool() {
+                    LAST_FOCUS.set(focus.0 as isize);
+                }
+                return default();
             }
-            default()
+            with_app(App::activated);
+            let saved = HWND(LAST_FOCUS.get() as _);
+            let target = if LAST_FOCUS.get() != 0
+                && unsafe { IsWindow(Some(saved)) }.as_bool()
+                && unsafe { IsWindowEnabled(saved) }.as_bool()
+                && unsafe { IsWindowVisible(saved) }.as_bool()
+            {
+                Some(saved)
+            } else {
+                with_app(|app| app.windows_list)
+            };
+            match target {
+                Some(control) => {
+                    unsafe {
+                        let _ = SetFocus(Some(control));
+                    }
+                    LRESULT(0)
+                }
+                None => default(),
+            }
+        }
+        WM_RELAYOUT => {
+            with_app(|app| {
+                app.dpi = unsafe { GetDpiForWindow(app.window) }.max(96);
+                app.relayout();
+                app.refresh_status();
+            });
+            LRESULT(0)
         }
         WM_EVENTS => {
             if with_app(App::drain_events) == Some(true) {
@@ -1888,6 +2104,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         }
         WM_CTLCOLORSTATIC => static_colours(HDC(w.0 as _), HWND(l.0 as _)),
         WM_CTLCOLORLISTBOX => list_colours(HDC(w.0 as _)),
+        // The corners around the standard push buttons.
+        WM_CTLCOLORBTN => LOOK.with(|cell| LRESULT(cell.borrow().bg.0 as isize)),
         WM_SETTINGCHANGE => {
             let colours = l.0 != 0 && {
                 let name = unsafe { PCWSTR(l.0 as *const u16).to_string() }.unwrap_or_default();
@@ -1916,11 +2134,17 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            with_app(|app| {
+            let done = with_app(|app| {
                 app.dpi = dpi.max(96);
                 app.relayout();
                 app.refresh_status();
             });
+            if done.is_none() {
+                // Sent while the app state was busy (a resize crossing monitors): later.
+                unsafe {
+                    let _ = PostMessageW(Some(window), WM_RELAYOUT, WPARAM(0), LPARAM(0));
+                }
+            }
             LRESULT(0)
         }
         WM_CLOSE => {

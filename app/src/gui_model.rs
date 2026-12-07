@@ -22,14 +22,6 @@ pub enum Mode {
 impl Mode {
     pub const ALL: [Mode; 3] = [Mode::ScaleOnly, Mode::Games, Mode::Video];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::ScaleOnly => "Scale only",
-            Mode::Games => "Games: frame generation x2",
-            Mode::Video => "Video: smooth playback (media mode)",
-        }
-    }
-
     /// The name on the mode's card.
     pub fn title(self) -> &'static str {
         match self {
@@ -254,7 +246,7 @@ pub enum Ended {
 /// Where the window is between runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
-    /// No run; how the last one ended, until the choices change.
+    /// No run; how the last one ended, until another window is chosen.
     Idle(Option<Ended>),
     Running,
     Stopping,
@@ -310,13 +302,13 @@ pub fn status(view: &View) -> (String, Tone) {
         Phase::Idle(Some(Ended::Failed(error))) => {
             let first = error.lines().next().unwrap_or("").trim();
             (
-                format!("The run failed: {}", shorten(first, 120)),
+                format!("The run failed: {}", shorten(first, 90)),
                 Tone::Error,
             )
         }
         Phase::Idle(_) if !view.hotkey => (
             format!(
-                "Start is off because {} is in use by another app. Close that app, then come back to this window.",
+                "{} is in use by another app, so Start is off. Close that app, then come back here.",
                 view.shortcut
             ),
             Tone::Error,
@@ -349,6 +341,8 @@ pub struct Palette {
     /// Text on an accent fill.
     pub on_accent: u32,
     pub error: u32,
+    /// Text on a control that is off (exempt from the contrast minimum).
+    pub disabled: u32,
 }
 
 impl Palette {
@@ -361,6 +355,7 @@ impl Palette {
         accent: 0xF0B443,
         on_accent: 0x1C1F26,
         error: 0xFF8A80,
+        disabled: 0x8A919D,
     };
     pub const LIGHT: Palette = Palette {
         bg: 0xF6F7F9,
@@ -371,6 +366,7 @@ impl Palette {
         accent: 0x8A5A00,
         on_accent: 0xFFFFFF,
         error: 0xB42318,
+        disabled: 0x8A919D,
     };
 
     /// Every (text, background) pair the window draws.
@@ -589,7 +585,7 @@ mod tests {
             hotkey: false,
             ..view(&idle)
         });
-        assert!(text.starts_with("Start is off because Ctrl+Shift+F11"));
+        assert!(text.starts_with("Ctrl+Shift+F11 is in use by another app"));
         assert_eq!(tone, Tone::Error);
         assert_eq!(
             status(&View {
