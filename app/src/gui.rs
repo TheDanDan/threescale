@@ -50,8 +50,9 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::{
     BST_CHECKED, CB_SETCUEBANNER, CDDS_PREPAINT, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT,
     CDIS_SELECTED, CDIS_SHOWKEYBOARDCUES, CDRF_SKIPDEFAULT, COMBOBOXINFO, EM_SCROLLCARET,
-    EM_SETSEL, GetComboBoxInfo, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    NM_CUSTOMDRAW, NMCUSTOMDRAW, NMCUSTOMDRAW_DRAW_STATE_FLAGS, NMHDR, SetWindowTheme,
+    EM_SETMARGINS, EM_SETSEL, GetComboBoxInfo, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMCUSTOMDRAW_DRAW_STATE_FLAGS, NMHDR,
+    SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -89,19 +90,19 @@ const SHORTCUT: &str = "Ctrl+Shift+F11";
 
 /// The client area at 96 DPI, with the log hidden and shown.
 const WIDTH: i32 = 480;
-const HEIGHT: i32 = 474;
-const HEIGHT_WITH_LOG: i32 = 664;
+const HEIGHT: i32 = 478;
+const HEIGHT_WITH_LOG: i32 = 668;
 /// The status dot, left of the first line of the status, at 96 DPI.
 const DOT: Rect96 = Rect96 {
-    x: 22,
-    y: 430,
+    x: 20,
+    y: 434,
     w: 8,
     h: 8,
 };
 /// The log, at 96 DPI; the window paints its frame.
 const LOG: Rect96 = Rect96 {
     x: 21,
-    y: 499,
+    y: 503,
     w: 438,
     h: 148,
 };
@@ -522,14 +523,14 @@ impl App {
                 FontRole::Body,
             )?;
         }
-        label(self, "S&caler", r96(20, 290, 64, 20))?;
+        label(self, "S&caler", r96(20, 293, 64, 20))?;
         self.scalers = add(
             self,
             w!("COMBOBOX"),
             "",
             CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | tab | WS_GROUP.0,
             ID_SCALER,
-            r96(88, 286, 284, 200),
+            r96(88, 289, 284, 200),
             FontRole::Body,
         )?;
         // The run bar: the default button, painted through custom draw.
@@ -539,7 +540,7 @@ impl App {
             "Start",
             BS_DEFPUSHBUTTON as u32 | tab | WS_GROUP.0,
             ID_START,
-            r96(20, 328, 440, 56),
+            r96(20, 330, 440, 56),
             FontRole::Body,
         )?;
         self.hint = add(
@@ -548,7 +549,7 @@ impl App {
             &format!("Or press {SHORTCUT} in any app, and again to stop."),
             PLAIN,
             -1,
-            r96(20, 392, 440, 20),
+            r96(20, 394, 440, 20),
             FontRole::Body,
         )?;
         self.status = add(
@@ -558,7 +559,7 @@ impl App {
             PLAIN,
             -1,
             // Two lines: the status can be a sentence and an instruction.
-            r96(38, 424, 334, 38),
+            r96(36, 428, 334, 38),
             FontRole::Body,
         )?;
         self.show_log = add(
@@ -567,11 +568,11 @@ impl App {
             "Show &log",
             BS_PUSHBUTTON as u32 | tab,
             ID_SHOW_LOG,
-            r96(380, 422, 80, 26),
+            r96(380, 427, 80, 24),
             FontRole::Body,
         )?;
         // Right before the log, so screen readers name the log after it.
-        self.log_label = label(self, "Details", r96(20, 474, 440, 20))?;
+        self.log_label = label(self, "Details", r96(20, 478, 440, 20))?;
         self.log_view = add(
             self,
             w!("EDIT"),
@@ -659,8 +660,27 @@ impl App {
                     combo.bottom - combo.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                // Show log matches, centred on the status line's first line.
+                let height = combo.bottom - combo.top;
+                let _ = SetWindowPos(
+                    self.show_log,
+                    None,
+                    self.scale(380),
+                    self.scale(438) - height / 2,
+                    self.scale(80),
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
         }
+        // The log's text keeps clear of its painted frame.
+        let margin = self.scale(6) as isize;
+        send(
+            self.log_view,
+            EM_SETMARGINS,
+            (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+            margin | (margin << 16),
+        );
         let old = LOOK.with(|cell| {
             let mut look = cell.borrow_mut();
             look.dpi = self.dpi;
@@ -1670,7 +1690,10 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
         FillRect(dc, &all, look.bg);
     }
     let accent = if disabled { p.disabled } else { p.accent };
-    let border = if checked {
+    let border = if checked && disabled {
+        // During a run the chosen card stays quiet; its filled ring still shows the choice.
+        (p.line, s(2))
+    } else if checked {
         (accent, s(2))
     } else if has(CDIS_HOT) && !disabled {
         (p.muted, s(1))
@@ -1974,7 +1997,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     with_app(App::refresh_windows);
                 }
                 (ID_SHOW_LOG, BN_CLICKED) => {
-                    with_app(|app| app.set_log_shown(!app.log_shown));
+                    with_app(|app| {
+                        // The person's choice, saved; an error opening it is not.
+                        let shown = !app.log_shown;
+                        app.log_chosen = shown;
+                        app.set_log_shown(shown);
+                    });
                 }
                 (ID_WINDOWS, CBN_SELCHANGE) => {
                     with_app(App::selection_changed);
@@ -2026,16 +2054,18 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             {
                 Some(saved)
             } else {
-                with_app(|app| app.windows_list)
+                // The window list, or Stop while a run has the choices off.
+                with_app(|app| {
+                    if unsafe { IsWindowEnabled(app.windows_list) }.as_bool() {
+                        app.windows_list
+                    } else {
+                        app.start
+                    }
+                })
             };
             match target {
-                Some(control) => {
-                    unsafe {
-                        let _ = SetFocus(Some(control));
-                    }
-                    LRESULT(0)
-                }
-                None => default(),
+                Some(control) if unsafe { SetFocus(Some(control)) }.is_ok() => LRESULT(0),
+                _ => default(),
             }
         }
         WM_RELAYOUT => {

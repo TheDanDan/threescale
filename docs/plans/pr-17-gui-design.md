@@ -155,3 +155,46 @@ hover tracking with `TrackMouseEvent`.
 
 Declined: dropping the cue banner. `CB_SETCUEBANNER` works on a drop-down list with Common Controls 6, and the
 status line says the same thing anyway.
+
+## Interrogate (3 adversaries: A and B on Sonnet, C on Opus)
+
+Round 1 read the whole change. B compared the run lifecycle with PR 15 statement by statement and found no
+regression. A traced every message that can arrive while the app state or `Look` is borrowed and found no
+panic or deadlock path.
+
+| # | Finding | Found by | Fix |
+|---|---|---|---|
+| 1 | The status line was one line with an ellipsis, so it cut off the audio delay and the shortcut message's instruction. | C | Two lines, wrapped. The failure reason is cut to 90 characters. |
+| 2 | `DrawFocusRect` inverts, so the focus ring vanished on light cards, the amber bar and high contrast. | C | A dotted pen in the text colour. |
+| 3 | 1 px borders lost their right and bottom edges; thicker ones were uneven. | C | `PS_INSIDEFRAME` pens, no inset. |
+| 4 | After Alt+Tab no control had focus. | A, C | Focus is saved on deactivation and given back on activation (else the window list, or Stop during a run). |
+| 5 | The end of a run called `SetFocus`, which can activate the window from behind a game. | A | Only when the window is already active. |
+| 6 | Starting from the keyboard disabled the focused control. | A | Focus moves to Stop first. |
+| 7 | A `WM_DPICHANGED` that arrives while the app state is borrowed was dropped. | A | It posts a relayout for later. |
+| 8 | Resizing a minimized window (an error opening the log) used its minimized position. | A | The restore size is changed through the window placement. |
+| 9 | Refresh kept a stale "The window closed." when the selection went away; a failed start kept the last delay. | B | Refresh treats a changed selection like a new pick; the delay is cleared. |
+| 10 | An error opened the log and saved it as the person's choice. | B | `log_chosen` is saved; an error only shows it. |
+| 11 | Live region: a name change alone is ignored by Narrator. | C | `IAccPropServices` sets the UIA LiveSetting (polite) on the status. |
+| 12 | Dark mode: the drop-down lists' scrollbars and the push buttons' corners stayed light; the log's black border. | C | `DarkMode_Explorer` on each combo's list, `WM_CTLCOLORBTN`, and a painted `line` frame around the log. The dark title bar falls back to attribute 19 on older Windows 10. |
+| 13 | High contrast drew disabled text like enabled text. | C | A `disabled` token (`COLOR_GRAYTEXT` there). |
+| 14 | The hint named the shortcut while another app held it; the log kept the old instructions and mode jargon. | C | The hint hides then; the log says "Starting Video with bilinear". |
+
+CI then caught two real problems that reading did not: a startup crash (`0xC000041D`) from `DrawTextW` on an
+empty string, fixed by skipping empty text, and cards and run bar that drew nothing because returning
+`CDRF_SKIPDEFAULT` at `CDDS_PREERASE` makes a button skip its prepaint too. Both were confirmed fixed by the CI
+screenshots (decoded from the job log).
+
+Round 2 read the fixes and the screenshots:
+
+| # | Finding | Found by | Fix |
+|---|---|---|---|
+| 1 | Show log never set `log_chosen`, so the person's toggle was not saved. | B | The button sets it. |
+| 2 | The activation fallback could pick the disabled window list during a run. | A | Stop then; Windows' default if focus still fails. |
+| 3 | The chosen card's border during a run was the loudest thing after Stop. | C | `line` border while disabled; the filled ring shows the choice. |
+| 4 | The log text touched its frame; Show log and Refresh heights differed; the dot sat 2 px right of the left edge; the Scaler row's spacing was uneven. | C | Edit margins, matched heights, aligned dot, Scaler row moved down 3 px. |
+| 5 | A white border on Stop when hovered. | C | Hover changes the fill; the amber border stays. |
+
+Accepted:
+- Refresh's disabled look in dark mode is faint (the system's dark button theme). It does nothing during a run.
+- For a DPI-unaware target, the run bar shows the app's own size, which can differ from its size on screen.
+- The minimized-window restore size is not clamped to the work area.
