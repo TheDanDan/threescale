@@ -24,7 +24,14 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         None => {
             free_console_if_own();
-            std::process::exit(gui::run(&[])?)
+            match gui::run(&[]) {
+                Ok(code) => std::process::exit(code),
+                Err(error) => {
+                    // Started from Explorer there is no console to print to.
+                    gui::show_error(&format!("{error:#}"));
+                    std::process::exit(1)
+                }
+            }
         }
         Some("gui") => std::process::exit(gui::run(&args[1..])?),
         Some("capture") => capture(&args[1..]),
@@ -199,6 +206,7 @@ fn scale(args: &[String]) -> anyhow::Result<()> {
             flow_divisor,
             seconds,
             adapter,
+            stop_hint: "close the window or press Ctrl+C to stop",
         },
         stop_on_ctrl_c(),
         &mut |line| println!("{line}"),

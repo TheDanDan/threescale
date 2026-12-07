@@ -27,6 +27,8 @@ pub struct Session {
     pub flow_divisor: Option<u32>,
     pub seconds: Option<f64>,
     pub adapter: AdapterChoice,
+    /// How the user stops the run, for the first line of the log.
+    pub stop_hint: &'static str,
 }
 
 /// Runs until the window closes, `seconds` pass, `stop` is set, or an error.
@@ -42,6 +44,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         flow_divisor,
         seconds,
         adapter,
+        stop_hint,
     } = session;
     let framegen = if mode == Mode::Games { 2u32 } else { 1 };
     let mut flow_changes = 0usize;
@@ -52,7 +55,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
     let refresh = refresh_period().unwrap_or(TICKS_PER_SECOND / 60);
     let (w, h) = overlay.size();
     log(format!(
-        "scaling {name:?} to {w}x{h} at {:.1} Hz with {scaler:?}, frame generation x{framegen}, on {}; close the window or press Ctrl+C to stop",
+        "scaling {name:?} to {w}x{h} at {:.1} Hz with {scaler:?}, frame generation x{framegen}, on {}; {stop_hint}",
         TICKS_PER_SECOND as f64 / refresh as f64,
         gpu.adapter_name
     ));

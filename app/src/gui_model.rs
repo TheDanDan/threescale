@@ -82,19 +82,21 @@ impl Settings {
     /// Reads `key=value` lines. Unknown keys and bad values keep the defaults.
     pub fn parse(text: &str) -> Self {
         let mut settings = Self::default();
+        // A byte-order mark, as some editors write, is not part of the first key.
+        let text = text.trim_start_matches('\u{feff}');
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            match key.trim() {
+            let value = value.trim().to_lowercase();
+            match key.trim().to_lowercase().as_str() {
                 "mode" => {
-                    if let Some(mode) = Mode::from_key(value.trim()) {
+                    if let Some(mode) = Mode::from_key(&value) {
                         settings.mode = mode;
                     }
                 }
                 "scaler" => {
-                    if let Some(index) = SCALERS.iter().position(|(_, name)| *name == value.trim())
-                    {
+                    if let Some(index) = SCALERS.iter().position(|(_, name)| *name == value) {
                         settings.scaler = index;
                     }
                 }
@@ -143,6 +145,17 @@ pub fn listable(windows: Vec<WindowInfo>) -> Vec<(isize, String)> {
     list
 }
 
+/// Which entry of a fresh `listed` to select, given the window selected before: the same
+/// window if it is still there, else one with the same title (a restarted game gets a new
+/// handle), else none, so a Start never picks an unrelated window.
+pub fn reselect(listed: &[(isize, String)], previous: Option<&(isize, String)>) -> Option<usize> {
+    let (handle, title) = previous?;
+    listed
+        .iter()
+        .position(|(h, _)| h == handle)
+        .or_else(|| listed.iter().position(|(_, t)| t == title))
+}
+
 /// The run log the GUI shows: the latest lines only.
 #[derive(Debug, Default)]
 pub struct Log {
@@ -178,6 +191,8 @@ impl Log {
 
 /// The blended-refresh count from media mode's end-of-run report line.
 pub fn blended_count(line: &str) -> Option<u64> {
+    // Only the report line: a window title could contain "blended" too.
+    let line = line.strip_prefix("media: ")?;
     let before = line.split(" blended").next()?;
     if before.len() == line.len() {
         return None;
@@ -244,6 +259,13 @@ mod tests {
             Settings::default()
         );
         assert_eq!(
+            Settings::parse("\u{feff}MODE=Video\nScaler=Nearest"),
+            Settings {
+                mode: Mode::Video,
+                scaler: 3
+            }
+        );
+        assert_eq!(
             Settings::parse(" mode = scale \r\nscaler=nearest\r\n"),
             Settings {
                 mode: Mode::ScaleOnly,
@@ -258,6 +280,16 @@ mod tests {
             scaler_at(index);
         }
         assert!(matches!(scaler_at(99), Scaler::Fsr { .. }));
+    }
+
+    #[test]
+    fn a_reopened_window_is_found_by_title_and_nothing_else_is_guessed() {
+        let listed = vec![(1, "Calculator".to_string()), (9, "Game".to_string())];
+        assert_eq!(reselect(&listed, Some(&(9, "Game".into()))), Some(1));
+        // The game restarted with a new handle.
+        assert_eq!(reselect(&listed, Some(&(4, "Game".into()))), Some(1));
+        assert_eq!(reselect(&listed, Some(&(4, "Gone".into()))), None);
+        assert_eq!(reselect(&listed, None), None);
     }
 
     #[test]
@@ -282,5 +314,9 @@ mod tests {
         );
         assert_eq!(blended_count("media: nothing here"), None);
         assert_eq!(blended_count("x blended"), None);
+        assert_eq!(
+            blended_count("media mode: showing \"clip 9 blended\" at 1920x1080"),
+            None
+        );
     }
 }

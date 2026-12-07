@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     GetSysColorBrush, HDC, HFONT, ReleaseDC, SelectObject, SetBkColor,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Console::{GetConsoleWindow, SetConsoleCtrlHandler};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Controls::{
@@ -35,13 +36,14 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, SystemParametersInfoForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_F11,
+    EnableWindow, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, SetFocus, UnregisterHotKey,
+    VK_F11,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use crate::gui_model::{
-    Log, Mode, SCALERS, Settings, WindowInfo, blended_count, listable, scaler_at,
+    Log, Mode, SCALERS, Settings, WindowInfo, blended_count, listable, reselect, scaler_at,
 };
 use crate::session::{self, Session};
 
@@ -95,6 +97,13 @@ struct App {
     adapter: AdapterChoice,
     smoke: Option<Smoke>,
     saw_error: bool,
+    /// Whether the stop shortcut is ours: a run covers the screen, so without it there may
+    /// be no way back to the Stop button.
+    hotkey: bool,
+    /// The window chosen last, kept across a Refresh.
+    chosen: Option<(isize, String)>,
+    /// While draining a batch of log lines, the log view is updated once at the end.
+    batching: bool,
 }
 
 /// A control's place in 96-DPI units.
@@ -104,6 +113,28 @@ struct Rect96 {
     y: i32,
     w: i32,
     h: i32,
+}
+
+static GUI_WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn on_console_event(_event: u32) -> BOOL {
+    let window = GUI_WINDOW.load(Ordering::SeqCst);
+    unsafe {
+        let _ = PostMessageW(Some(HWND(window as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    true.into()
+}
+
+/// Shows an error in a message box, for when there is no console to print it to.
+pub fn show_error(text: &str) {
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(format!("ThreeScale could not start:\n\n{text}")),
+            &HSTRING::from(TITLE),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 thread_local! {
@@ -170,6 +201,9 @@ pub fn run(args: &[String]) -> Result<i32> {
             exit_code: 1,
         }),
         saw_error: false,
+        hotkey: false,
+        chosen: None,
+        batching: false,
     };
     app.build()?;
     app.apply(&load_settings());
@@ -183,11 +217,19 @@ pub fn run(args: &[String]) -> Result<i32> {
         )
     }
     .is_ok();
+    app.hotkey = registered;
     app.push_log(if registered {
-        format!("Pick a window and a mode, then press Start or {SHORTCUT}.")
+        format!(
+            "Pick a window and a mode, then press Start or {SHORTCUT}. A run covers the screen the window is on: press {SHORTCUT} again to stop."
+        )
     } else {
-        format!("Pick a window and a mode, then press Start. ({SHORTCUT} is taken by another app.)")
+        format!(
+            "{SHORTCUT} is taken by another app. A run covers the screen and {SHORTCUT} is the way to stop it, so Start stays off until that app lets it go and ThreeScale is restarted."
+        )
     });
+    // From a terminal, Ctrl+C closes the window the normal way: the run stops and reports.
+    GUI_WINDOW.store(window.0 as isize, Ordering::SeqCst);
+    let _ = unsafe { SetConsoleCtrlHandler(Some(on_console_event), true) };
     let smoke_seconds = app.smoke.as_ref().map(|s| s.seconds);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     unsafe {
@@ -203,12 +245,16 @@ pub fn run(args: &[String]) -> Result<i32> {
             post(1);
             std::thread::sleep(Duration::from_secs_f64(seconds));
             post(2);
+            // A watchdog: the run must have ended well before this.
+            std::thread::sleep(Duration::from_secs(60));
+            post(3);
         });
     }
 
     let mut message = MSG::default();
     unsafe {
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+        // GetMessage returns -1 on error: stop then too.
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             // Tab between controls, Enter presses the default button.
             if IsDialogMessageW(window, &message).as_bool() {
                 continue;
@@ -385,7 +431,10 @@ impl App {
             self,
             w!("EDIT"),
             "",
-            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL.0 | WS_BORDER.0,
+            // Want-return, so Enter in the log does not press Start.
+            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_WANTRETURN) as u32
+                | WS_VSCROLL.0
+                | WS_BORDER.0,
             ID_LOG,
             Rect96 {
                 x: 12,
@@ -454,7 +503,7 @@ impl App {
     }
 
     fn refresh_windows(&mut self) {
-        let selected = self.selected_window().map(|(handle, _)| handle);
+        let previous = self.selected_window().or_else(|| self.chosen.clone());
         self.listed = listable(top_level_windows());
         send(self.windows_list, CB_RESETCONTENT, 0, 0);
         for (_, title) in &self.listed {
@@ -465,12 +514,14 @@ impl App {
                 HSTRING::from(title.as_str()).as_ptr() as isize,
             );
         }
-        let keep = selected
-            .and_then(|h| self.listed.iter().position(|(handle, _)| *handle == h))
-            .unwrap_or(0);
-        if !self.listed.is_empty() {
-            send(self.windows_list, CB_SETCURSEL, keep, 0);
-        }
+        // The same window, or one with its title; never a guess.
+        let keep = reselect(&self.listed, previous.as_ref());
+        send(
+            self.windows_list,
+            CB_SETCURSEL,
+            keep.unwrap_or(usize::MAX),
+            0,
+        );
     }
 
     fn selected_window(&self) -> Option<(isize, String)> {
@@ -483,6 +534,12 @@ impl App {
             println!("{line}");
         }
         self.log.push(line);
+        if !self.batching {
+            self.show_log();
+        }
+    }
+
+    fn show_log(&self) {
         unsafe {
             let _ = SetWindowTextW(self.log_view, &HSTRING::from(self.log.text()));
         }
@@ -496,8 +553,14 @@ impl App {
         send(self.log_view, EM_SCROLLCARET, 0, 0);
     }
 
-    /// Start or Stop, from the button or the shortcut.
+    /// Start or Stop, from the button.
     fn toggle(&mut self) {
+        self.toggle_from(false);
+    }
+
+    /// Start or Stop. From the shortcut, a Start that cannot go ahead brings this window to
+    /// the front, since its log says why.
+    fn toggle_from(&mut self, shortcut: bool) {
         if let Some(worker) = &self.worker {
             // A second press while stopping does nothing.
             if !worker.stop.swap(true, Ordering::SeqCst) {
@@ -505,18 +568,51 @@ impl App {
             }
             return;
         }
+        if !self.start_run() && shortcut {
+            unsafe {
+                let _ = SetForegroundWindow(self.window);
+            }
+        }
+    }
+
+    /// The choices cannot change during a run: they would not apply to it.
+    fn set_choices_enabled(&self, enabled: bool) {
+        let refresh = unsafe { GetDlgItem(Some(self.window), ID_REFRESH) }.unwrap_or_default();
+        for control in [self.windows_list, self.scalers, refresh]
+            .into_iter()
+            .chain(self.modes)
+        {
+            unsafe {
+                let _ = EnableWindow(control, enabled);
+            }
+        }
+    }
+
+    /// Starts a run on the chosen window. Returns whether it started.
+    fn start_run(&mut self) -> bool {
+        if !self.hotkey && self.smoke.is_none() {
+            self.push_log(format!(
+                "Start is off: without {SHORTCUT} there would be no way to stop a run that covers the screen."
+            ));
+            return false;
+        }
         let Some((handle, title)) = self.selected_window() else {
-            self.push_log("No window selected. Press Refresh to list them again.".into());
-            return;
+            self.push_log(
+                "No window selected. Pick one, or press Refresh to list them again.".into(),
+            );
+            return false;
         };
         if !unsafe { IsWindow(Some(HWND(handle as _))) }.as_bool() {
             self.push_log(format!(
                 "{title:?} has closed. Press Refresh to list the windows again."
             ));
-            return;
+            return false;
         }
+        self.chosen = Some((handle, title.clone()));
         let settings = self.settings();
-        save_settings(&settings);
+        if self.smoke.is_none() {
+            save_settings(&settings);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let sender = self.sender.clone();
         let gui = self.window.0 as isize;
@@ -534,6 +630,7 @@ impl App {
                 flow_divisor: None,
                 seconds: None,
                 adapter,
+                stop_hint: "press Stop or Ctrl+Shift+F11 to stop",
             };
             let line_sender = sender.clone();
             let mut log = |line: String| {
@@ -553,7 +650,9 @@ impl App {
         });
         self.worker = Some(Worker { stop, thread });
         self.set_start("Stop", true);
+        self.set_choices_enabled(false);
         self.push_log(format!("Starting: {}", settings.mode.label()));
+        true
     }
 
     fn set_start(&self, text: &str, enabled: bool) {
@@ -565,6 +664,14 @@ impl App {
 
     /// Takes the worker's events. Returns true if the window should now close.
     fn drain_events(&mut self) -> bool {
+        self.batching = true;
+        let close = self.drain_batch();
+        self.batching = false;
+        self.show_log();
+        close
+    }
+
+    fn drain_batch(&mut self) -> bool {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Line(line) => self.push_log(line),
@@ -580,6 +687,10 @@ impl App {
                         }
                     }
                     self.set_start("Start", true);
+                    self.set_choices_enabled(true);
+                    unsafe {
+                        let _ = SetFocus(Some(self.start));
+                    }
                     if let Some(smoke) = self.smoke.as_mut() {
                         let blended = self
                             .log
@@ -629,7 +740,19 @@ impl App {
                     Ok(()) => println!("smoke: saved gui.png"),
                     Err(error) => println!("smoke: no screenshot: {error:#}"),
                 }
+                if self.worker.is_none() {
+                    // Start did not take: pressing the button now would start, not stop.
+                    println!("smoke: no run is going");
+                    unsafe {
+                        let _ = DestroyWindow(self.window);
+                    }
+                    return None;
+                }
                 Some(self.start)
+            }
+            3 => {
+                println!("smoke: the run did not end within 60 s of Stop");
+                std::process::exit(1);
             }
             _ => None,
         }
@@ -738,7 +861,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             LRESULT(0)
         }
         WM_HOTKEY if w.0 as i32 == HOTKEY => {
-            with_app(App::toggle);
+            with_app(|app| app.toggle_from(true));
             LRESULT(0)
         }
         WM_EVENTS => {
@@ -788,6 +911,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_CLOSE => {
             // With a run going, stop it first and close once it has ended.
             let running = with_app(|app| {
+                if app.closing {
+                    // Asked twice: the run is stuck. Leave without it.
+                    std::process::exit(1);
+                }
                 if app.worker.is_some() {
                     app.closing = true;
                     app.push_log("Closing once the run has stopped...".into());
@@ -810,7 +937,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         }
         WM_DESTROY => {
             with_app(|app| {
-                save_settings(&app.settings());
+                if app.smoke.is_none() {
+                    save_settings(&app.settings());
+                }
                 unsafe {
                     let _ = UnregisterHotKey(Some(app.window), HOTKEY);
                 }
@@ -848,7 +977,8 @@ fn top_level_windows() -> Vec<WindowInfo> {
                 title,
                 tool: ex_style & WS_EX_TOOLWINDOW.0 != 0,
                 cloaked: cloaked != 0,
-                own: process == GetCurrentProcessId(),
+                // The console this was started from belongs to conhost, not to us.
+                own: process == GetCurrentProcessId() || window == GetConsoleWindow(),
             });
         }
         true.into()

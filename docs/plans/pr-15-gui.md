@@ -111,3 +111,30 @@ Folded in above:
 
 Declined: a GUI crate. egui, iced and slint would each add a second GPU stack and a large dependency tree for
 seven controls.
+
+## Interrogate (3 adversaries: A and B on Sonnet, C on Opus)
+
+B compared the moved loop statement by statement with the old `main.rs` and found no change in behaviour. A
+traced every message that can arrive while the app state is borrowed and found no path that drops one. Both
+reported thread affinity (WGC's free-threaded frame pool, the overlay created and pumped on the worker) and the
+worker lifecycle as sound.
+
+| # | Finding | Found by | Fix |
+|---|---|---|---|
+| 1 | A run's overlay is topmost and covers the screen, the GUI included. If another app holds the shortcut, nothing can stop the run. | A, C | The first log line says the shortcut stops a run. Without the shortcut, Start stays off and the log says why. |
+| 2 | After Refresh, the selection fell back to the first window by name. A restarted game (new handle) meant the next Start scaled an unrelated window, and the first window was preselected at startup. | C | `reselect` keeps the same handle, else the same title, else selects nothing. Covered by a host test. A shortcut press that cannot start brings the window to the front. |
+| 3 | Mode, scaler and window stayed editable during a run, and the changes were silently ignored. | C | They are disabled while a run is going. Focus returns to Start afterwards. |
+| 4 | The log told GUI users to press Ctrl+C. | A, C | `Session::stop_hint`: the command line says Ctrl+C, the GUI says Stop or the shortcut. In a terminal, Ctrl+C on `threescale gui` now closes the window the normal way. |
+| 5 | Closing during a stuck startup could never finish. | A | A second close exits the process. |
+| 6 | The log text was reset for every line, which broke scrolling and selection and cost quadratic time. | A | It is updated once per batch of events. |
+| 7 | Enter in the log pressed Start. | A | `ES_WANTRETURN`. |
+| 8 | A GUI startup error after a double-click was printed to a console that had already been freed. | A, C | A message box shows it. |
+| 9 | `--smoke` overwrote the user's settings, and its step 2 could start a run instead of stopping one. It also had no watchdog. | A, C | Smoke runs don't save settings. Step 2 fails if no run is going. A third step exits 1 if the run has not ended 60 s after Stop. |
+| 10 | `blended_count` matched any line containing "N blended", window titles included. The settings file ignored a byte-order mark and mixed case. | C | Only `media: ` report lines are parsed. The byte-order mark is stripped and keys and values are lowercased. Covered by host tests. |
+| 11 | The terminal's own console window showed up in the list, and `GetMessage`'s -1 was treated as a message. | A, B | The console window is excluded. The loop stops on -1. |
+
+Accepted:
+- Stop and Ctrl+C take effect once the run's setup (device, capture) has finished, which normally takes well
+  under a second.
+- A lost wake-up would need a full message queue (10,000 messages).
+- Windows with identical titles are told apart only by their order.

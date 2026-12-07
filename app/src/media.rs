@@ -41,6 +41,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
         scaler,
         flow_divisor,
         seconds,
+        stop_hint,
         ..
     } = session;
     let mut gpu = Gpu::new(adapter)?;
@@ -56,7 +57,7 @@ pub fn run(session: Session, stop: &AtomicBool, log: &mut dyn FnMut(String)) -> 
     let mut flow_scale = FlowScale::new(1, MAX_DIVISOR, flow_divisor.is_none());
     let (w, h) = overlay.size();
     log(format!(
-        "media mode: showing {name:?} at {w}x{h}, one frame per refresh at {:.2} Hz, with {scaler:?}, on {}; close the window or press Ctrl+C to stop",
+        "media mode: showing {name:?} at {w}x{h}, one frame per refresh at {:.2} Hz, with {scaler:?}, on {}; {stop_hint}",
         TICKS_PER_SECOND as f64 / nominal as f64,
         gpu.adapter_name
     ));
