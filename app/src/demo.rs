@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, HBRUSH, HDC, ReleaseDC,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
+    FillRect, GdiFlush, GetDC, HBRUSH, HDC, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -106,10 +107,15 @@ fn pump() -> bool {
 
 fn draw(window: HWND, (width, height): (i32, i32), frame: u64, fps: f64) {
     unsafe {
-        let dc = GetDC(Some(window));
-        if dc.is_invalid() {
+        let screen = GetDC(Some(window));
+        if screen.is_invalid() {
             return;
         }
+        // Draw off screen and copy once, so the compositor never sees half a frame (which
+        // a capture would report as an extra frame).
+        let dc = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let old = SelectObject(dc, bitmap.into());
         fill(
             dc,
             RECT {
@@ -152,8 +158,12 @@ fn draw(window: HWND, (width, height): (i32, i32), frame: u64, fps: f64) {
                 if on { 0x00_FF_FF } else { 0x00_00_00 },
             );
         }
+        let _ = BitBlt(screen, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
         let _ = GdiFlush();
-        ReleaseDC(Some(window), dc);
+        SelectObject(dc, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(Some(window), screen);
     }
 }
 

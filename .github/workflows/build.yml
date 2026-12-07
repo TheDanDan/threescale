@@ -36,6 +36,7 @@ jobs:
       - name: App starts and exits cleanly on WARP
         run: cargo run -p threescale -- --warp
       - name: Media mode on the demo source (WARP)
+        timeout-minutes: 5
         shell: pwsh
         run: |
           cargo build --release -p threescale

@@ -168,6 +168,10 @@ impl Flow {
             (1..=MAX_DIVISOR).contains(&divisor),
             "flow divisor must be 1 to {MAX_DIVISOR}, got {divisor}"
         );
+        if divisor != self.divisor {
+            // A flow estimated at another scale is not the one a warp would expect.
+            self.estimated = None;
+        }
         self.divisor = divisor;
         Ok(())
     }
@@ -222,7 +226,9 @@ impl Flow {
 
     /// The pair whose flow [`Flow::estimate`] last computed, if it is still valid.
     pub fn estimated(&self) -> Option<u64> {
-        self.estimated.map(|(key, _, _)| key)
+        self.estimated
+            .filter(|&(_, _, divisor)| divisor == self.divisor)
+            .map(|(key, _, _)| key)
     }
 
     /// Writes the frame at time `t` between the pair last given to [`Flow::estimate`]
@@ -679,14 +685,21 @@ mod tests {
             flow.warp(&mut gpu, &frame, &frame, (w, h - 8), 0.5, &output, 1)
                 .is_err()
         );
+        flow.warp(&mut gpu, &frame, &frame, (w, h), 0.5, &output, 1)
+            .unwrap();
+        // The same scale again keeps the flow; a new scale drops it, even on the way back,
+        // and says so, so a caller that checks `estimated` estimates again.
+        flow.set_divisor(1).unwrap();
+        assert_eq!(flow.estimated(), Some(1));
         flow.set_divisor(2).unwrap();
+        assert_eq!(flow.estimated(), None);
+        flow.set_divisor(1).unwrap();
+        assert_eq!(flow.estimated(), None);
         assert!(
             flow.warp(&mut gpu, &frame, &frame, (w, h), 0.5, &output, 1)
                 .is_err()
         );
-        flow.set_divisor(1).unwrap();
-        flow.warp(&mut gpu, &frame, &frame, (w, h), 0.5, &output, 1)
-            .unwrap();
+        flow.estimate(&mut gpu, &frame, &frame, (w, h), 1).unwrap();
         // An interpolate overwrites the fields.
         flow.interpolate(&mut gpu, &frame, &frame, (w, h), 0.5, &output)
             .unwrap();

@@ -17,8 +17,9 @@ pub const SLOTS: usize = 8;
 
 /// Gaps that set the first period estimate.
 const WARMUP_GAPS: usize = 8;
-/// Warm-up gaps longer than this many times their median are dropped from the mean.
-const WARMUP_OUTLIER: f64 = 1.6;
+/// Warm-up gaps longer than this many times their median (a pause) are dropped from the
+/// mean. Not less: 50 fps on 60 Hz has gaps of 1 and 2 refreshes, and both count.
+const WARMUP_OUTLIER: f64 = 2.5;
 /// The line is fitted through at most this many recent frames.
 const FIT_WINDOW: usize = 120;
 /// Fewer points than this: keep the warm-up period and fit only the phase.
@@ -34,6 +35,24 @@ const OFF_LINE: f64 = 0.5;
 const OFF_LINE_RESTART: u32 = 3;
 /// Successive content times are at least this share of a period apart.
 const MIN_STEP: f64 = 0.5;
+
+/// Least-squares slope through `points` and the largest distance of a point from the line,
+/// or `None` with fewer than two distinct x values.
+fn line_fit(points: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let n = points.len() as f64;
+    let mx = points.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = points.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxx: f64 = points.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    if sxx <= 0.0 {
+        return None;
+    }
+    let slope = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / sxx;
+    let worst = points
+        .iter()
+        .map(|p| (p.1 - my - slope * (p.0 - mx)).abs())
+        .fold(0.0, f64::max);
+    Some((slope, worst))
+}
 
 /// What to do with a captured frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,6 +104,8 @@ pub struct ContentClock {
     off_line: u32,
     generation: u64,
     restarts: u32,
+    /// The display refresh period the capture times are snapped to, if known.
+    refresh: Option<f64>,
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -104,12 +125,19 @@ impl ContentClock {
         self.restarts
     }
 
+    /// Tells the clock the display refresh period: capture times are snapped to its
+    /// vblanks, so a frame can sit up to one refresh after its place on the line.
+    pub fn set_refresh(&mut self, refresh: f64) {
+        self.refresh = Some(refresh);
+    }
+
     /// Forgets everything, including the period, for example after a frame-size change.
     pub fn restart(&mut self) {
-        let (generation, restarts) = (self.generation, self.restarts);
+        let (generation, restarts, refresh) = (self.generation, self.restarts, self.refresh);
         *self = Self::default();
         self.generation = generation;
         self.restarts = restarts;
+        self.refresh = refresh;
     }
 
     /// Places a frame captured at `time`.
@@ -134,7 +162,16 @@ impl ContentClock {
         };
         let period = line.period;
         let last_index = self.last.map_or(-1, |(index, _)| index);
-        let index = (((time as f64 - line.origin) / period).round() as i64).max(last_index + 1);
+        let mut index = (((time as f64 - line.origin) / period).round() as i64).max(last_index + 1);
+        if let Some(refresh) = self.refresh
+            && index > last_index + 1
+            && (time as f64 - line.at(last_index + 1)).abs() <= refresh / 2.0 + period * 0.1
+        {
+            // Within the vblank snapping of the next frame's place: take it as the next
+            // frame, not a drop. A source under twice the refresh rate (50 fps on 60 Hz)
+            // snaps by most of a period, which rounding alone misreads.
+            index = last_index + 1;
+        }
         let residual = time as f64 - line.at(index);
         if residual.abs() > period * OFF_LINE {
             self.off_line += 1;
@@ -191,12 +228,32 @@ impl ContentClock {
         self.points.clear();
         self.off_line = 0;
         self.last = None;
-        let mut index = 0i64;
-        for (i, &time) in times.iter().enumerate() {
-            if i > 0 {
-                let gap = (time - times[i - 1]) as f64;
-                index += ((gap / period).round() as i64).max(1);
+        // Number the frames consecutively unless that does not fit a straight line: gaps
+        // alone mislead, since 48 fps on 60 Hz has gaps of 1.6 periods with no frame
+        // missing. Vblank snapping moves each frame by less than a period, so with nothing
+        // dropped every frame lies within half a period of the line. Otherwise a frame was
+        // dropped in warm-up: number by rounded gaps instead.
+        let fits = |indices: &[i64]| {
+            let points: Vec<(f64, f64)> = indices
+                .iter()
+                .zip(times)
+                .map(|(&i, &t)| (i as f64, (t - times[0]) as f64))
+                .collect();
+            line_fit(&points).is_some_and(|(slope, worst)| worst <= slope * OFF_LINE && slope > 0.0)
+        };
+        let consecutive: Vec<i64> = (0..times.len() as i64).collect();
+        let indices = if fits(&consecutive) {
+            consecutive
+        } else {
+            let mut by_gap = vec![0i64];
+            for pair in times.windows(2) {
+                let step = (((pair[1] - pair[0]) as f64 / period).round() as i64).max(1);
+                by_gap.push(by_gap.last().unwrap() + step);
             }
+            by_gap
+        };
+        let index = *indices.last().unwrap();
+        for (&index, &time) in indices.iter().zip(times) {
             self.points.push_back((index, time));
         }
         self.line = Some(Line {
@@ -300,10 +357,19 @@ impl Pick {
     }
 }
 
-/// The delay starts at one period plus this many refreshes.
+/// The delay starts at one period plus this many refreshes...
 const START_EXTRA_REFRESHES: f64 = 3.0;
-/// And grows to at most one period plus this many.
-const MAX_EXTRA_REFRESHES: f64 = 8.0;
+/// ...or plus this many ticks, whichever is longer: capture lag is roughly fixed in time,
+/// so a fast display needs more refreshes of margin.
+const START_EXTRA_TICKS: f64 = 300_000.0;
+/// It grows to at most this many refreshes past the start.
+const GROWTH_REFRESHES: f64 = 5.0;
+/// With no late frame for this long, the delay shrinks back towards the start...
+const QUIET_TICKS: f64 = 30.0 * TICKS_PER_SECOND as f64;
+/// ...by this share of a refresh per refresh, too little to see.
+const SHRINK_PER_REFRESH: f64 = 0.005;
+/// Each late frame after a shrink doubles the quiet time needed, up to this.
+const MAX_QUIET_TICKS: f64 = 480.0 * TICKS_PER_SECOND as f64;
 /// A source this close to the refresh rate, or faster, gains nothing from blending.
 const FAST_SOURCE: f64 = 1.05;
 /// Blend weights this close to 0 or 1 show the frame itself.
@@ -325,7 +391,17 @@ pub struct Timeline {
     extra: f64,
     /// The last content time shown, and its generation.
     shown: Option<(u64, f64)>,
+    /// The delay beyond one period that content time was chosen with.
+    shown_extra: f64,
     late: u32,
+    /// The last display time asked about.
+    display: Option<f64>,
+    /// When the last frame came late (or the run started), in display time.
+    quiet_from: Option<f64>,
+    /// How long the delay must go without a late frame before it shrinks.
+    quiet_needed: f64,
+    /// The delay shrank since the last late frame.
+    shrank: bool,
 }
 
 impl Timeline {
@@ -334,10 +410,19 @@ impl Timeline {
         Self {
             refresh,
             held: VecDeque::new(),
-            extra: refresh * START_EXTRA_REFRESHES,
+            extra: start_extra(refresh),
             shown: None,
+            shown_extra: 0.0,
             late: 0,
+            display: None,
+            quiet_from: None,
+            quiet_needed: QUIET_TICKS,
+            shrank: false,
         }
+    }
+
+    fn largest_extra(&self) -> f64 {
+        start_extra(self.refresh) + self.refresh * GROWTH_REFRESHES
     }
 
     /// Updates the refresh period as the display clock measures it.
@@ -355,10 +440,11 @@ impl Timeline {
         period + self.extra
     }
 
-    /// Drops every frame, for example after a frame-size change.
+    /// Drops every frame and starts the delay over, for example after a frame-size change.
     pub fn clear(&mut self) {
-        self.held.clear();
-        self.shown = None;
+        let late = self.late;
+        *self = Self::new(self.refresh);
+        self.late = late;
     }
 
     /// The slot to upload the next frame into: a free one, else the oldest frame's.
@@ -377,16 +463,28 @@ impl Timeline {
             Admit::Timed(frame) => Some(frame),
         };
         self.held.retain(|h| h.slot != slot);
+        let previous = self.held.back().and_then(|h| h.frame);
         let mut grew = None;
         if let Some(frame) = frame
+            && let Some(previous) = previous
             && let Some((generation, shown)) = self.shown
             && generation == frame.generation
-            && frame.time <= shown
+            && previous.generation == frame.generation
+            && frame.index == previous.index + 1
+            && shown > previous.time
+            // Frames held up together are one late event, not several.
+            && self.shown_extra + (shown - previous.time) + self.refresh / 2.0 > self.extra
         {
-            // Content already past this frame was on screen: it arrived too late.
+            // Content past the previous frame was due before this one, the other end of
+            // the blend, arrived: it was held instead, so this frame came too late.
             self.late += 1;
-            let extra = (self.extra + (shown - frame.time) + self.refresh / 2.0)
-                .min(self.refresh * MAX_EXTRA_REFRESHES);
+            if self.shrank {
+                self.quiet_needed = (self.quiet_needed * 2.0).min(MAX_QUIET_TICKS);
+                self.shrank = false;
+            }
+            self.quiet_from = self.display;
+            let extra = (self.shown_extra + (shown - previous.time) + self.refresh / 2.0)
+                .min(self.largest_extra());
             if extra > self.extra {
                 self.extra = extra;
                 grew = Some(extra);
@@ -399,6 +497,7 @@ impl Timeline {
     /// What to show on the refresh at display time `display`, for a source `period`
     /// (`None` while unknown).
     pub fn pick(&mut self, display: i64, period: Option<f64>) -> Pick {
+        self.shrink_when_quiet(display as f64);
         let Some(newest) = self.held.back().copied() else {
             return Pick::Nothing;
         };
@@ -417,6 +516,7 @@ impl Timeline {
             at = at.max(shown);
         }
         self.shown = Some((generation, at));
+        self.shown_extra = self.extra;
         let frames: Vec<(usize, ContentFrame)> = self
             .held
             .iter()
@@ -428,7 +528,14 @@ impl Timeline {
             return Pick::Hold(newest.slot);
         }
         if at < first.time {
-            return Pick::Hold(first_slot);
+            // Not yet time for this generation (just after a pause or seek): keep showing
+            // the last frame before it, if one is still held.
+            let before = self
+                .held
+                .iter()
+                .take_while(|h| h.frame.is_none_or(|f| f.generation != generation))
+                .last();
+            return Pick::Hold(before.map_or(first_slot, |h| h.slot));
         }
         for pair in frames.windows(2) {
             let ((previous, a), (next, b)) = (pair[0], pair[1]);
@@ -454,6 +561,24 @@ impl Timeline {
         }
         Pick::Hold(newest.slot)
     }
+}
+
+impl Timeline {
+    /// After a quiet spell with no late frame, eases the delay back towards its start.
+    fn shrink_when_quiet(&mut self, display: f64) {
+        self.display = Some(display);
+        let quiet_from = *self.quiet_from.get_or_insert(display);
+        let start = start_extra(self.refresh);
+        if self.extra > start && display - quiet_from >= self.quiet_needed {
+            self.extra = (self.extra - self.refresh * SHRINK_PER_REFRESH).max(start);
+            self.shrank = true;
+        }
+    }
+}
+
+/// The delay beyond one period that a run starts with.
+fn start_extra(refresh: f64) -> f64 {
+    (refresh * START_EXTRA_REFRESHES).max(START_EXTRA_TICKS)
 }
 
 /// DXGI's frame statistics: the last present the display showed and its vblank.
@@ -591,8 +716,12 @@ mod tests {
             (30.0, 60.0),
             (24.0, 144.0),
             (24_000.0 / 1001.0, 59.94),
+            (48.0, 60.0),
+            (50.0, 60.0),
+            (50.0, 144.0),
         ] {
             let mut clock = ContentClock::default();
+            clock.set_refresh(TICKS_PER_SECOND as f64 / hz);
             let frames = quantised(fps, hz, 400, 1e9);
             let timed = feed(&mut clock, &frames);
             assert_eq!(timed.len(), 400 - WARMUP_GAPS, "{fps} on {hz}");
@@ -708,9 +837,10 @@ mod tests {
     }
 
     fn simulate(fps: f64, hz: f64, seconds: f64, lag: f64, gaps: &[(f64, f64)]) -> Run {
-        simulate_from(fps, hz, seconds, lag, gaps, None)
+        simulate_from(fps, hz, seconds, lag, gaps, None, 0.0, &[])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn simulate_from(
         fps: f64,
         hz: f64,
@@ -718,6 +848,8 @@ mod tests {
         lag: f64,
         gaps: &[(f64, f64)],
         extra: Option<f64>,
+        jitter: f64,
+        hiccups: &[(usize, f64)],
     ) -> Run {
         let refresh = TICKS_PER_SECOND as f64 / hz;
         let mut frames = quantised(fps, hz, (fps * seconds) as usize, 1e8);
@@ -728,9 +860,30 @@ mod tests {
                 .any(|&(a, b)| *content >= 1e8 + a * 1e7 && *content < 1e8 + b * 1e7)
         });
         let mut clock = ContentClock::default();
+        clock.set_refresh(refresh);
         let mut timeline = Timeline::new(refresh);
         if let Some(extra) = extra {
             timeline.extra = extra;
+        }
+        // Each frame's own capture lag: `lag` plus up to `jitter`, plus any hiccup.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let lags: Vec<f64> = (0..frames.len())
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let hiccup: f64 = hiccups.iter().filter(|h| h.0 == i).map(|h| h.1).sum();
+                lag + jitter * (seed % 1000) as f64 / 1000.0 + hiccup
+            })
+            .collect();
+        let mut arrivals: Vec<(f64, usize)> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.1 as f64 + lags[i], i))
+            .collect();
+        // Frames are delivered in order: one held up holds up those behind it.
+        for i in 1..arrivals.len() {
+            arrivals[i].0 = arrivals[i].0.max(arrivals[i - 1].0);
         }
         let mut next = 0;
         let mut picks = Vec::new();
@@ -739,7 +892,7 @@ mod tests {
         let end = frames.last().unwrap().1 as f64 + 1e7;
         let mut now = 1e8;
         while now < end {
-            while next < frames.len() && frames[next].1 as f64 + lag <= now {
+            while next < frames.len() && arrivals[next].0 <= now {
                 let admit = clock.on_frame(frames[next].1);
                 if admit != Admit::Ignore {
                     let slot = timeline.claim();
@@ -806,7 +959,98 @@ mod tests {
         assert!(run.timeline.late() >= 1);
         assert_eq!(run.late_after_settle, 0);
         let refresh = TICKS_PER_SECOND as f64 / 60.0;
-        assert!(run.timeline.extra > refresh * START_EXTRA_REFRESHES);
+        assert!(run.timeline.extra > start_extra(refresh));
+    }
+
+    #[test]
+    fn a_jittery_capture_grows_the_delay_until_steps_are_even() {
+        // Capture lag of 1 to 4 refreshes on 60 Hz, and 2 to 4 on 144 Hz: more than the
+        // starting delay covers, but never more than the frame itself (adversary C's case).
+        for (fps, hz, lag, jitter) in [
+            (24.0, 60.0, 16.7, 50.0),
+            (24.0, 60.0, 33.3, 33.3),
+            (24.0, 144.0, 13.9, 13.9),
+            (30.0, 60.0, 16.7, 33.3),
+        ] {
+            let run = simulate_from(fps, hz, 30.0, lag * MS, &[], None, jitter * MS, &[]);
+            let refresh = TICKS_PER_SECOND as f64 / hz;
+            let steps: Vec<f64> = run.shown.windows(2).map(|w| w[1] - w[0]).collect();
+            let tail = &steps[steps.len() / 3..steps.len() - 30];
+            // Steps within 1% of a refresh are even: easing the delay back moves them 0.5%.
+            let uneven = tail
+                .iter()
+                .filter(|s| (*s - refresh).abs() > refresh * 0.01)
+                .count();
+            // A late frame is a hitch of its own; once the delay has grown, none remain.
+            assert!(
+                uneven <= 2 && run.timeline.late() <= 3,
+                "{fps} on {hz}, lag {lag}+{jitter} ms: {uneven} uneven steps, {} late, delay {:.1} ms",
+                run.timeline.late(),
+                run.timeline.extra / MS
+            );
+            let held_past = run.picks[run.picks.len() / 3..run.picks.len() - 30]
+                .iter()
+                .filter(|(_, p)| matches!(p, Pick::Hold(_)))
+                .count();
+            // Holds remain only where the content time falls on a frame (30 on 60).
+            if fps == 24.0 {
+                assert!(held_past * 20 < run.picks.len(), "{held_past} holds");
+            }
+        }
+    }
+
+    #[test]
+    fn the_delay_eases_back_after_one_hiccup() {
+        let refresh = TICKS_PER_SECOND as f64 / 60.0;
+        // Frame 200 is held up 90 ms once, at about 8 s; the run lasts 80 s.
+        let run = simulate_from(
+            24.0,
+            60.0,
+            80.0,
+            4.0 * MS,
+            &[],
+            None,
+            0.0,
+            &[(200, 90.0 * MS)],
+        );
+        assert_eq!(run.timeline.late(), 1);
+        assert_eq!(run.timeline.extra, start_extra(refresh));
+        // Easing back is invisible: no step more than 1% off a refresh after the hiccup.
+        let steps: Vec<f64> = run.shown.windows(2).map(|w| w[1] - w[0]).collect();
+        let worst = steps[1000..steps.len() - 30]
+            .iter()
+            .map(|s| (s - refresh).abs())
+            .fold(0.0, f64::max);
+        assert!(worst <= refresh * 0.01, "{:.3} ms", worst / MS);
+    }
+
+    #[test]
+    fn after_a_pause_the_old_frame_stays_until_the_new_one_is_due() {
+        let refresh = 166_667.0;
+        let period = 416_667.0;
+        let mut timeline = Timeline::new(refresh);
+        let frame = |generation, index, time| {
+            Admit::Timed(ContentFrame {
+                generation,
+                index,
+                time,
+            })
+        };
+        for (i, slot) in (0..3).zip([0, 1, 2]) {
+            timeline.push(slot, frame(1, i, i as f64 * period));
+        }
+        // Resumed: the new generation's first frame is at 10 s.
+        timeline.push(3, frame(2, 0, 1e8));
+        let delay = timeline.delay(period);
+        // Shortly before it is due, the last frame of the old generation is still shown.
+        assert_eq!(
+            timeline.pick((1e8 + delay - refresh) as i64, Some(period)),
+            Pick::Hold(2)
+        );
+        assert_eq!(
+            timeline.pick((1e8 + delay + 1.0) as i64, Some(period)),
+            Pick::Hold(3)
+        );
     }
 
     #[test]
@@ -814,7 +1058,7 @@ mod tests {
         let run = simulate(24.0, 60.0, 12.0, 4.0 * MS, &[(5.0, 7.0)]);
         let refresh = TICKS_PER_SECOND as f64 / 60.0;
         assert_eq!(run.timeline.late(), 0);
-        assert_eq!(run.timeline.extra, refresh * START_EXTRA_REFRESHES);
+        assert_eq!(run.timeline.extra, start_extra(refresh));
     }
 
     #[test]
@@ -846,8 +1090,8 @@ mod tests {
         // 30 fps on 60 Hz with the delay at its cap: the frames the timeline asks for are
         // still held, so it blends every other refresh as usual.
         let refresh = TICKS_PER_SECOND as f64 / 60.0;
-        let cap = refresh * MAX_EXTRA_REFRESHES;
-        let run = simulate_from(30.0, 60.0, 10.0, 4.0 * MS, &[], Some(cap));
+        let cap = Timeline::new(refresh).largest_extra();
+        let run = simulate_from(30.0, 60.0, 10.0, 4.0 * MS, &[], Some(cap), 0.0, &[]);
         assert_eq!(run.timeline.extra, cap);
         assert_eq!(run.timeline.late(), 0);
         let tail = &run.picks[150..run.picks.len() - 30];
