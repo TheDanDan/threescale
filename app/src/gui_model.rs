@@ -22,11 +22,21 @@ pub enum Mode {
 impl Mode {
     pub const ALL: [Mode; 3] = [Mode::ScaleOnly, Mode::Games, Mode::Video];
 
-    pub fn label(self) -> &'static str {
+    /// The name on the mode's card.
+    pub fn title(self) -> &'static str {
         match self {
             Mode::ScaleOnly => "Scale only",
-            Mode::Games => "Games: frame generation x2",
-            Mode::Video => "Video: smooth playback (media mode)",
+            Mode::Games => "Games",
+            Mode::Video => "Video",
+        }
+    }
+
+    /// The line under the title on the mode's card.
+    pub fn description(self) -> &'static str {
+        match self {
+            Mode::ScaleOnly => "Fills the screen with a sharper picture. No frames added.",
+            Mode::Games => "Doubles the frame rate with generated frames.",
+            Mode::Video => "Smooth playback at the screen's rate. Adds a short delay.",
         }
     }
 
@@ -45,10 +55,10 @@ impl Mode {
 
 /// The scalers the GUI offers: (label, the name `Scaler` parses).
 pub const SCALERS: [(&str, &str); 4] = [
-    ("FSR (sharp)", "fsr"),
-    ("Bilinear", "bilinear"),
-    ("Integer", "integer"),
-    ("Nearest", "nearest"),
+    ("FSR: sharp, for most games", "fsr"),
+    ("Bilinear: soft, lightest", "bilinear"),
+    ("Integer: whole multiples, for pixel art", "integer"),
+    ("Nearest: blocky pixels", "nearest"),
 ];
 
 /// The scaler at `index` in [`SCALERS`], FSR if out of range.
@@ -67,6 +77,8 @@ pub struct Settings {
     pub mode: Mode,
     /// Index into [`SCALERS`].
     pub scaler: usize,
+    /// Whether the log is shown.
+    pub log: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +86,7 @@ impl Default for Settings {
         Self {
             mode: Mode::Games,
             scaler: 0,
+            log: false,
         }
     }
 }
@@ -100,6 +113,11 @@ impl Settings {
                         settings.scaler = index;
                     }
                 }
+                "log" => match value.as_str() {
+                    "shown" => settings.log = true,
+                    "hidden" => settings.log = false,
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -108,9 +126,10 @@ impl Settings {
 
     pub fn print(&self) -> String {
         format!(
-            "mode={}\nscaler={}\n",
+            "mode={}\nscaler={}\nlog={}\n",
             self.mode.key(),
-            SCALERS.get(self.scaler).unwrap_or(&SCALERS[0]).1
+            SCALERS.get(self.scaler).unwrap_or(&SCALERS[0]).1,
+            if self.log { "shown" } else { "hidden" }
         )
     }
 }
@@ -200,6 +219,190 @@ pub fn blended_count(line: &str) -> Option<u64> {
     before.rsplit(' ').next()?.parse().ok()
 }
 
+/// The picture delay media mode reports, in ms, from its own delay lines only (a window
+/// title in another line could contain the same words).
+pub fn audio_delay_ms(line: &str) -> Option<u32> {
+    let rest = if line.starts_with("source at ") {
+        line.split_once("set the player's audio delay to +")?.1
+    } else {
+        line.strip_prefix("a frame arrived late: media mode now delays the picture by ")?
+    };
+    let number = rest.split(" ms").next()?;
+    if number.len() == rest.len() {
+        return None;
+    }
+    number.parse().ok()
+}
+
+/// How the last run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    Stopped,
+    /// The scaled window closed, which ends a run on its own.
+    WindowClosed,
+    Failed(String),
+}
+
+/// Where the window is between runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    /// No run; how the last one ended, until another window is chosen.
+    Idle(Option<Ended>),
+    Running,
+    Stopping,
+    /// Stopping because the window is closing.
+    Closing,
+}
+
+/// How the status line is coloured. The words always say the same thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Quiet,
+    Active,
+    Error,
+}
+
+/// What the status line reads from.
+pub struct View<'a> {
+    pub phase: &'a Phase,
+    /// Whether the stop shortcut is ours.
+    pub hotkey: bool,
+    pub windows: usize,
+    pub selected: bool,
+    pub mode: Mode,
+    /// The window being scaled, or the one selected.
+    pub target: &'a str,
+    pub delay_ms: Option<u32>,
+    pub shortcut: &'a str,
+}
+
+/// `text` cut to `max` characters, with "..." when cut.
+pub fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(3)).collect();
+    format!("{}...", kept.trim_end())
+}
+
+/// The status line: one sentence on what is happening and what to do next.
+pub fn status(view: &View) -> (String, Tone) {
+    let target = shorten(view.target, 40);
+    let delay = match (view.mode, view.delay_ms) {
+        (Mode::Video, Some(ms)) => format!(" Set the audio delay to +{ms} ms in your player."),
+        _ => String::new(),
+    };
+    match view.phase {
+        Phase::Running => (
+            format!("Running {} on \"{target}\".{delay}", view.mode.title()),
+            Tone::Active,
+        ),
+        Phase::Stopping => ("Stopping...".into(), Tone::Active),
+        Phase::Closing => ("Closing once the run has stopped...".into(), Tone::Active),
+        Phase::Idle(Some(Ended::Failed(error))) => {
+            let first = error.lines().next().unwrap_or("").trim();
+            (
+                format!("The run failed: {}", shorten(first, 90)),
+                Tone::Error,
+            )
+        }
+        Phase::Idle(_) if !view.hotkey => (
+            format!(
+                "{} is in use by another app, so Start is off. Close that app, then come back here.",
+                view.shortcut
+            ),
+            Tone::Error,
+        ),
+        Phase::Idle(Some(Ended::Stopped)) => (format!("Stopped.{delay}"), Tone::Quiet),
+        Phase::Idle(Some(Ended::WindowClosed)) => {
+            (format!("The window closed.{delay}"), Tone::Quiet)
+        }
+        Phase::Idle(None) if view.windows == 0 => (
+            "No windows found. Open your game or player, then press Refresh.".into(),
+            Tone::Quiet,
+        ),
+        Phase::Idle(None) if !view.selected => ("Choose a window to scale.".into(), Tone::Quiet),
+        Phase::Idle(None) => ("Ready.".into(), Tone::Quiet),
+    }
+}
+
+/// The window's colours, as 0xRRGGBB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Palette {
+    pub bg: u32,
+    /// Cards and the log.
+    pub surface: u32,
+    /// Borders only, never text.
+    pub line: u32,
+    pub text: u32,
+    pub muted: u32,
+    /// The selected mode and the run bar.
+    pub accent: u32,
+    /// Text on an accent fill.
+    pub on_accent: u32,
+    pub error: u32,
+    /// Text on a control that is off (exempt from the contrast minimum).
+    pub disabled: u32,
+}
+
+impl Palette {
+    pub const DARK: Palette = Palette {
+        bg: 0x1C1F26,
+        surface: 0x262A33,
+        line: 0x3B414D,
+        text: 0xE9ECF1,
+        muted: 0xA4ACB9,
+        accent: 0xF0B443,
+        on_accent: 0x1C1F26,
+        error: 0xFF8A80,
+        disabled: 0x8A919D,
+    };
+    pub const LIGHT: Palette = Palette {
+        bg: 0xF6F7F9,
+        surface: 0xFFFFFF,
+        line: 0xC4CAD3,
+        text: 0x1A1C20,
+        muted: 0x5B6270,
+        accent: 0x8A5A00,
+        on_accent: 0xFFFFFF,
+        error: 0xB42318,
+        disabled: 0x8A919D,
+    };
+
+    /// Every (text, background) pair the window draws.
+    #[cfg(test)]
+    pub fn text_pairs(&self) -> [(u32, u32); 8] {
+        [
+            (self.text, self.bg),
+            (self.text, self.surface),
+            (self.muted, self.bg),
+            (self.muted, self.surface),
+            (self.accent, self.surface),
+            (self.accent, self.bg),
+            (self.on_accent, self.accent),
+            (self.error, self.bg),
+        ]
+    }
+}
+
+/// The WCAG contrast ratio of two 0xRRGGBB colours.
+#[cfg(test)]
+pub fn contrast(a: u32, b: u32) -> f64 {
+    fn luminance(c: u32) -> f64 {
+        let channel = |shift: u32| {
+            let v = ((c >> shift) & 0xFF) as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +454,7 @@ mod tests {
         let settings = Settings {
             mode: Mode::Video,
             scaler: 2,
+            log: true,
         };
         assert_eq!(Settings::parse(&settings.print()), settings);
         assert_eq!(Settings::parse(""), Settings::default());
@@ -262,14 +466,16 @@ mod tests {
             Settings::parse("\u{feff}MODE=Video\nScaler=Nearest"),
             Settings {
                 mode: Mode::Video,
-                scaler: 3
+                scaler: 3,
+                log: false,
             }
         );
         assert_eq!(
-            Settings::parse(" mode = scale \r\nscaler=nearest\r\n"),
+            Settings::parse(" mode = scale \r\nscaler=nearest\r\nlog=Shown\r\n"),
             Settings {
                 mode: Mode::ScaleOnly,
-                scaler: 3
+                scaler: 3,
+                log: true,
             }
         );
     }
@@ -318,5 +524,129 @@ mod tests {
             blended_count("media mode: showing \"clip 9 blended\" at 1920x1080"),
             None
         );
+    }
+
+    #[test]
+    fn the_audio_delay_is_read_from_media_modes_lines_only() {
+        assert_eq!(
+            audio_delay_ms(
+                "source at 23.976 fps; media mode delays the picture by 42 ms, so set the player's audio delay to +42 ms to keep lip sync"
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            audio_delay_ms("a frame arrived late: media mode now delays the picture by 84 ms"),
+            Some(84)
+        );
+        assert_eq!(
+            audio_delay_ms(
+                "media mode: showing \"set the player's audio delay to +9 ms\" at 1920x1080"
+            ),
+            None
+        );
+        assert_eq!(audio_delay_ms("source at 30 fps; no delay"), None);
+    }
+
+    fn view(phase: &Phase) -> View<'_> {
+        View {
+            phase,
+            hotkey: true,
+            windows: 3,
+            selected: true,
+            mode: Mode::Video,
+            target: "mpv - film.mkv",
+            delay_ms: None,
+            shortcut: "Ctrl+Shift+F11",
+        }
+    }
+
+    #[test]
+    fn the_status_says_what_is_happening_and_what_to_do() {
+        let idle = Phase::Idle(None);
+        assert_eq!(status(&view(&idle)), ("Ready.".into(), Tone::Quiet));
+        assert_eq!(
+            status(&View {
+                selected: false,
+                ..view(&idle)
+            })
+            .0,
+            "Choose a window to scale."
+        );
+        assert!(
+            status(&View {
+                windows: 0,
+                selected: false,
+                ..view(&idle)
+            })
+            .0
+            .starts_with("No windows found.")
+        );
+        let (text, tone) = status(&View {
+            hotkey: false,
+            ..view(&idle)
+        });
+        assert!(text.starts_with("Ctrl+Shift+F11 is in use by another app"));
+        assert_eq!(tone, Tone::Error);
+        assert_eq!(
+            status(&View {
+                delay_ms: Some(42),
+                ..view(&Phase::Running)
+            }),
+            (
+                "Running Video on \"mpv - film.mkv\". Set the audio delay to +42 ms in your player."
+                    .into(),
+                Tone::Active
+            )
+        );
+        assert_eq!(
+            status(&View {
+                mode: Mode::Games,
+                delay_ms: Some(42),
+                ..view(&Phase::Running)
+            })
+            .0,
+            "Running Games on \"mpv - film.mkv\"."
+        );
+        assert_eq!(status(&view(&Phase::Stopping)).0, "Stopping...");
+        assert!(status(&view(&Phase::Closing)).0.starts_with("Closing"));
+        assert_eq!(
+            status(&View {
+                delay_ms: Some(42),
+                ..view(&Phase::Idle(Some(Ended::Stopped)))
+            })
+            .0,
+            "Stopped. Set the audio delay to +42 ms in your player."
+        );
+        assert_eq!(
+            status(&view(&Phase::Idle(Some(Ended::WindowClosed)))).0,
+            "The window closed."
+        );
+        assert_eq!(
+            status(&view(&Phase::Idle(Some(Ended::Failed(
+                "no adapter\ncaused by: x".into()
+            ))))),
+            ("The run failed: no adapter".into(), Tone::Error)
+        );
+        let long = "x".repeat(100);
+        let text = status(&View {
+            target: &long,
+            ..view(&Phase::Running)
+        })
+        .0;
+        assert!(text.len() < 70 && text.contains("..."), "{text}");
+    }
+
+    #[test]
+    fn every_text_colour_meets_wcag_aa() {
+        for palette in [Palette::DARK, Palette::LIGHT] {
+            for (text, background) in palette.text_pairs() {
+                let ratio = contrast(text, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{text:06X} on {background:06X} is {ratio:.2}:1"
+                );
+            }
+        }
+        assert!((contrast(0xFFFFFF, 0x000000) - 21.0).abs() < 1e-9);
     }
 }

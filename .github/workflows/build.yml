@@ -84,12 +84,25 @@ jobs:
           $lines | ForEach-Object { Write-Host $_ }
           Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue
           if ($code -ne 0) { Write-Error "GUI smoke test exited with $code"; exit 1 }
-      - name: Upload the GUI screenshot
+      - name: Print the GUI screenshots as base64 (for reviewers who cannot download artifacts)
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in "gui-idle-light.png", "gui-idle-dark.png", "gui.png") {
+            if (-not (Test-Path $name)) { continue }
+            $text = [Convert]::ToBase64String([IO.File]::ReadAllBytes($name))
+            Write-Host "BEGIN-PNG $name"
+            for ($i = 0; $i -lt $text.Length; $i += 4000) {
+              Write-Host ("PNG " + $text.Substring($i, [Math]::Min(4000, $text.Length - $i)))
+            }
+            Write-Host "END-PNG $name"
+          }
+      - name: Upload the GUI screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gui-screenshot
-          path: gui.png
+          path: gui*.png
           if-no-files-found: ignore
       - name: Upload golden diffs on failure
         if: failure()
