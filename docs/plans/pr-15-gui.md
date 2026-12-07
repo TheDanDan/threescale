@@ -1,4 +1,4 @@
-# PR 12: A window to run ThreeScale without the command line
+# PR 15: A window to run ThreeScale without the command line
 
 ## Problem
 
@@ -7,68 +7,107 @@ a scaler or smooth video will not do that.
 
 ## Change
 
-`threescale` with no arguments opens a small window. The command-line subcommands stay exactly as they are,
-and `threescale --warp` still checks the device.
+`threescale` with no arguments, or a double-click on `threescale.exe`, opens a small window. `threescale gui`
+does the same from a terminal. The command-line subcommands stay as they are, and `threescale --warp` still
+checks the device.
 
-- **Layout.** The controls are, in order:
-  - *Window*: a list of visible top-level windows by title, with a Refresh button. ThreeScale's own windows
-    are left out.
-  - *Mode*, three choices:
+- **Layout:**
+  - *Window to scale*: a list of windows, with a Refresh button.
+  - *Mode*, one of three:
     - "Scale only";
-    - "Games: frame generation x2" (lowest latency);
-    - "Video: smooth playback (media mode)", with one line underneath: "Adds a little delay; the app shows how
-      much, so you can match your player's audio delay."
-  - *Scaler*: FSR (sharp), Bilinear, Integer, Nearest.
-  - A *Start/Stop* button.
-  - A status area that shows the latest lines of the run log. These are the same lines the command line
-    prints, including the video delay to set in the player.
-- **Shortcut.** Ctrl+Alt+S starts or stops from anywhere, through a global hotkey registered while the window is
-  open. A game in the foreground then needs no Alt+Tab.
-- **Mode presets.** Each mode maps to existing options: scale only is `--framegen 1`, games is
-  `--framegen 2 --flow-scale auto`, video is `--framegen media`. Nothing in the engine changes.
-- **Sessions on a worker thread.** The x2/scale loop moves out of `main.rs` into `app/src/session.rs`. That
-  module defines:
-  - `Session { window, mode, scaler, flow_divisor, seconds, adapter }`;
-  - `run(session, stop: &AtomicBool, log: &mut dyn FnMut(String))`.
+    - "Games: frame generation x2";
+    - "Video: smooth playback (media mode)". A note explains that video mode adds a little delay, and the log
+      says how much, so the same audio delay can be set in the player.
+  - *Scaler*: FSR (sharp), Bilinear, Integer or Nearest.
+  - *Start/Stop*.
+  - A log showing the last 200 lines the run prints. These are the same lines the command line prints.
+- **Shortcut.** Ctrl+Shift+F11 starts or stops from any app, through a global hotkey (`MOD_NOREPEAT`) registered
+  while the window is open, so a game in the foreground needs no Alt+Tab.
+  - Ctrl+Alt is AltGr on many layouts, so it is avoided.
+  - If another app holds the shortcut, the log says so.
+  - The button and the shortcut share one `toggle`. A press while a run is stopping does nothing.
+- **Mode presets.** They map to the existing options:
+  - scale only is `--framegen 1`;
+  - games is `--framegen 2` with the adaptive flow scale;
+  - video is `--framegen media`.
 
-  Media mode's `run` gets the same `stop` and `log` parameters. The command line passes a `println!` log and a
-  stop flag set by Ctrl+C, so the x2 path now also prints its report on Ctrl+C. The GUI runs the session on a
-  thread. Log lines go over a channel, and `PostMessage` wakes the UI to show them. The worker creates the
-  overlay, the capture and the GPU device itself, and it pumps its own messages, as the CLI does. Stop sets
-  the flag, and the worker ends its loop, prints the report and exits. The button stays disabled until the
-  worker finishes.
-- **The run ends on its own** when the target window closes or an error occurs. The status shows the error text,
-  and the button returns to Start.
-- **No console.** Started from Explorer, the process owns a console window it does not need. If no other process
-  shares the console (`GetConsoleProcessList` returns 1), the GUI frees it. Started from a terminal, the console
-  stays and the log also goes there.
-- **Look.** The app embeds a Common Controls v6 manifest dependency (a link argument in `app/build.rs`, MSVC only),
-  so the controls look native. The window is per-monitor DPI aware, and it lays out in units scaled by
-  `GetDpiForWindow`.
-- **Choices remembered.** The mode and scaler are saved to `%APPDATA%\ThreeScale\settings.txt`, one `key=value`
-  per line, and loaded at start. The window choice is not saved, because titles change.
+  Nothing in the engine changes.
+- **Sessions on a worker thread.** The scale and x2 loop moves out of `main.rs` into `app/src/session.rs`, as
+  `run(session, stop: &AtomicBool, log: &mut dyn FnMut(String))`. Media mode's `run` takes the same
+  arguments.
+  - **Command line:** it passes a `println!` log and a stop flag set by its own Ctrl+C handler. The x2 path now
+    also prints its report on Ctrl+C. The GUI and the command line never share a flag.
+  - **GUI:** it runs the session on a thread. Log lines go over a channel, and `PostMessage` wakes the UI to
+    show them.
+  - **Worker:** it creates the overlay, the capture and the GPU device itself, and it pumps its own messages, as
+    the command line does.
+  - **Threads:** handles cross threads as `isize`, because `HWND` is not `Send`. The worker catches a panic and
+    always reports that it finished, so the button cannot stay stuck.
+- **Stopping and closing:**
+  - Stop sets the flag. The worker ends its loop, prints the report and exits. The button is disabled until it
+    has.
+  - Closing the window during a run stops the run first, and closes once it has ended. The UI thread never
+    blocks on the worker.
+  - A run also ends on its own when the target window closes or an error occurs. The log shows the error, and
+    the button returns to Start.
+- **No console.** The binary keeps the console subsystem, so every command-line subcommand still prints. Started
+  from Explorer, the process owns a console it does not need. If no other process shares it
+  (`GetConsoleProcessList` returns 1), the GUI frees it, which may flash briefly. Started from a terminal, the
+  console stays.
+- **Look:**
+  - `app/build.rs` embeds a Common Controls 6 manifest dependency as a binary-only link argument (MSVC), and the
+    app calls `InitCommonControlsEx`, so the controls look native.
+  - The process is made per-monitor DPI aware before the window exists. Controls are laid out in 96-DPI units
+    scaled by `GetDpiForWindow`, and laid out again with a new font on `WM_DPICHANGED`. The font is the
+    system's message font.
+  - `IsDialogMessage` gives Tab and Enter.
+- **Window list.** It shows visible, uncloaked, non-tool windows with a title, and none of ThreeScale's own.
+  Each entry keeps the window's handle, and Start checks `IsWindow` again.
+- **Choices remembered.** The mode and scaler are saved to `%APPDATA%\ThreeScale\settings.txt` as `key=value`
+  lines, as a best effort through a temporary file and a rename. The window is not saved, because titles change.
 
 ## Host-tested logic (`app/src/gui_model.rs`, builds everywhere)
 
-- Which windows to list: no empty titles, none of ThreeScale's own windows (the overlay, the GUI, the demo is
-  allowed), sorted, de-duplicated by handle.
-- The mapping from mode to session options. The settings file parse and print round-trip, and unknown or broken
-  lines fall back to the defaults.
-- The status area keeps the last 200 lines.
+- Which windows to list:
+  - no empty titles;
+  - no tool, cloaked or own-process windows;
+  - no "Program Manager";
+  - sorted, and de-duplicated by handle.
+- The settings file round-trips, and broken files fall back to the defaults.
+- Every listed scaler parses.
+- The log keeps the latest 200 lines.
+- The blended count is read from media mode's report.
 
 ## CI
 
-`threescale gui --smoke "ThreeScale demo"` runs the real GUI on the runner, next to `threescale demo`. It:
-1. builds the window;
-2. checks that the demo window is in the list and selects it;
-3. picks Video, presses Start through the button's own message, waits 8 s, and presses Stop;
-4. saves a screenshot of the GUI (PrintWindow) to `gui.png`;
-5. exits 0 only if the log shows blended refreshes and the worker ended cleanly.
+`threescale gui --smoke "ThreeScale demo" --seconds 8 --warp` runs the real window next to `threescale demo`.
+A separate thread drives it by posting messages:
+1. selects the demo window from the list;
+2. picks Video with bilinear scaling, because the runner renders on the CPU;
+3. presses Start, using the `WM_COMMAND` notification a click sends, because `BM_CLICK` can fail on an inactive
+   window;
+4. after 8 s, saves a screenshot of the GUI (`PrintWindow`) to `gui.png`;
+5. presses Stop.
 
-CI uploads `gui.png` as an artifact, so the layout can be seen without a Windows PC.
+It exits 0 only if the log shows blended refreshes and the run ended without an error. CI uploads `gui.png`
+as an artifact, as a best effort.
 
 ## Not in this PR
 
 - A tray icon, start with Windows, or per-game profiles.
-- FSR sharpness, flow scale and adapter choices in the window (the command line keeps them).
-- An in-overlay FPS counter.
+- FSR sharpness, the flow scale and the adapter in the window. The command line keeps them.
+- An FPS counter in the overlay.
+
+## Plan review (Sonnet)
+
+Folded in above:
+- keep the console subsystem;
+- Ctrl+C handling belongs to the command line;
+- worker panics are caught, and the window closes only after the run stops;
+- a hotkey that is not AltGr, and one shared toggle;
+- `InitCommonControlsEx`, the message font, `WM_DPICHANGED` and `IsDialogMessage`;
+- cloaked and tool windows are filtered out;
+- WARP in the smoke test, and `WM_COMMAND` rather than `BM_CLICK`.
+
+Declined: a GUI crate. egui, iced and slint would each add a second GPU stack and a large dependency tree for
+seven controls.
