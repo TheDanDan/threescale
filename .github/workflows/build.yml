@@ -8,9 +8,6 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
-    env:
-      # TEMPORARY (PR 17 diagnosis): symbols for the GUI crash report.
-      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain from rust-toolchain.toml

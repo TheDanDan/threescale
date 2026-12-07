@@ -315,9 +315,6 @@ pub fn run(args: &[String]) -> Result<i32> {
             dwICC: ICC_STANDARD_CLASSES,
         });
     }
-    if smoke.is_some() {
-        crash_report();
-    }
     let window = create_main_window()?;
     let (sender, events) = channel();
     let dpi = unsafe { GetDpiForWindow(window) }.max(96);
@@ -1319,36 +1316,6 @@ impl App {
     }
 }
 
-/// TEMPORARY (PR 17 diagnosis): on a fatal exception in a smoke run, print where it was.
-fn crash_report() {
-    use windows::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, EXCEPTION_POINTERS,
-    };
-    unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-        let record = unsafe { &*(*info).ExceptionRecord };
-        let code = record.ExceptionCode.0 as u32;
-        // Access violation, stack overflow, illegal instruction, heap corruption.
-        if matches!(
-            code,
-            0xC0000005 | 0xC00000FD | 0xC000001D | 0xC0000374 | 0xC0000409
-        ) {
-            let base = unsafe { GetModuleHandleW(None) }.map_or(0, |m| m.0 as usize);
-            eprintln!(
-                "crash: code {code:#X} at {:p} (exe base {base:#X}), info {:X?}",
-                record.ExceptionAddress,
-                &record.ExceptionInformation[..record.NumberParameters.min(4) as usize]
-            );
-            if code != 0xC00000FD {
-                eprintln!("{}", std::backtrace::Backtrace::force_capture());
-            }
-        }
-        0 // EXCEPTION_CONTINUE_SEARCH
-    }
-    unsafe {
-        AddVectoredExceptionHandler(1, Some(handler));
-    }
-}
-
 /// Makes `status` a polite live region, so screen readers announce its changes. Best
 /// effort: `None` if COM is not available.
 fn live_region(status: HWND) -> Option<IAccPropServices> {
@@ -1785,9 +1752,10 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
             p.on_accent,
             p.on_accent,
         ),
+        // Hover changes the fill (to `bg`, a checked text pair); the amber border stays.
         RunState::Stop => (
-            p.surface,
-            Some((if hot { p.text } else { p.accent }, s(2))),
+            if hot { p.bg } else { p.surface },
+            Some((p.accent, s(2))),
             p.accent,
             p.muted,
         ),
