@@ -1976,10 +1976,8 @@ fn custom_draw(draw: &NMCUSTOMDRAW) -> Option<LRESULT> {
     if id != ID_START && !card {
         return None;
     }
-    if draw.dwDrawStage == CDDS_PREERASE {
-        // Everything is painted at prepaint; no erase in the face colour first.
-        return Some(LRESULT(CDRF_SKIPDEFAULT as isize));
-    }
+    // Only prepaint: skipping the erase stage (CDDS_PREERASE) makes a button skip its
+    // prepaint too, and nothing is drawn.
     if draw.dwDrawStage != CDDS_PREPAINT {
         return None;
     }
