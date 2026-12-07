@@ -20,6 +20,18 @@ Golden images live in `engine/tests/golden/`. When a change to a shader is inten
 
 MIT. Do not copy code from GPL projects (Magpie included) or anything from Lossless Scaling.
 
+## Video (media mode)
+
+```
+cargo run --release -p threescale -- scale --window "<player window title>" --framegen media
+cargo run --release -p threescale -- demo --fps 24        # a test source, if you have no video handy
+```
+
+Media mode shows one frame on every display refresh, each interpolated at the right moment of the video, so 24 fps
+film on a 60 Hz display moves evenly instead of in a 3:2 pattern. The picture runs a little behind the audio; the
+app prints by how much, so you can set the same audio delay in your player. DRM-protected streams (Netflix and
+similar in a browser) capture as black. See `docs/plans/pr-11-media-mode.md`.
+
 ## Frame generation bench
 
 ```

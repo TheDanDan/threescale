@@ -9,6 +9,7 @@ pub mod framegen;
 pub mod gpu;
 pub mod image;
 pub mod layout;
+pub mod media;
 pub mod metrics;
 #[cfg(windows)]
 pub mod overlay;

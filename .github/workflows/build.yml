@@ -35,6 +35,20 @@ jobs:
           cargo run --release -p fgbench -- run corpus --runs 1 --only repeat,blend,flow-cpu,flow-gpu,flow-gpu-d2
       - name: App starts and exits cleanly on WARP
         run: cargo run -p threescale -- --warp
+      - name: Media mode on the demo source (WARP)
+        shell: pwsh
+        run: |
+          cargo build --release -p threescale
+          $exe = "target\release\threescale.exe"
+          $demo = Start-Process -FilePath $exe -ArgumentList "demo","--fps","24","--seconds","30" -PassThru
+          Start-Sleep -Seconds 3
+          $lines = & $exe scale --window "ThreeScale demo" --framegen media --seconds 8 --warp --scaler bilinear 2>&1
+          $code = $LASTEXITCODE
+          $lines | ForEach-Object { Write-Host $_ }
+          Stop-Process -Id $demo.Id -ErrorAction SilentlyContinue
+          if ($code -ne 0) { Write-Error "media mode exited with $code"; exit 1 }
+          $text = $lines -join "`n"
+          if ($text -notmatch '(\d+) blended' -or [int]$Matches[1] -eq 0) { Write-Error "media mode blended no frames"; exit 1 }
       - name: Upload golden diffs on failure
         if: failure()
         uses: actions/upload-artifact@v4
