@@ -332,6 +332,8 @@ pub struct Palette {
     pub bg: u32,
     /// Cards and the log.
     pub surface: u32,
+    /// The selected mode card's fill.
+    pub select: u32,
     /// Borders only, never text.
     pub line: u32,
     pub text: u32,
@@ -346,43 +348,80 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// A deep indigo panel with a cyan signal colour.
     pub const DARK: Palette = Palette {
-        bg: 0x1C1F26,
-        surface: 0x262A33,
-        line: 0x3B414D,
-        text: 0xE9ECF1,
-        muted: 0xA4ACB9,
-        accent: 0xF0B443,
-        on_accent: 0x1C1F26,
-        error: 0xFF8A80,
-        disabled: 0x8A919D,
+        bg: 0x161A2E,
+        surface: 0x1F2440,
+        select: 0x173843,
+        line: 0x3A4066,
+        text: 0xECEEF8,
+        muted: 0xA5AACA,
+        accent: 0x52D3DC,
+        on_accent: 0x0E1224,
+        error: 0xFF8F86,
+        disabled: 0x7F84A3,
     };
+    /// Cool paper with deep teal.
     pub const LIGHT: Palette = Palette {
-        bg: 0xF6F7F9,
+        bg: 0xEDEFF6,
         surface: 0xFFFFFF,
-        line: 0xC4CAD3,
-        text: 0x1A1C20,
-        muted: 0x5B6270,
-        accent: 0x8A5A00,
+        select: 0xE1F3F4,
+        line: 0xBCC2D8,
+        text: 0x161A2E,
+        muted: 0x4F5679,
+        accent: 0x006D77,
         on_accent: 0xFFFFFF,
         error: 0xB42318,
-        disabled: 0x8A919D,
+        disabled: 0x8A8FA8,
     };
 
     /// Every (text, background) pair the window draws.
     #[cfg(test)]
-    pub fn text_pairs(&self) -> [(u32, u32); 8] {
+    pub fn text_pairs(&self) -> [(u32, u32); 11] {
         [
             (self.text, self.bg),
             (self.text, self.surface),
+            (self.text, self.select),
             (self.muted, self.bg),
             (self.muted, self.surface),
+            (self.muted, self.select),
             (self.accent, self.surface),
+            (self.accent, self.select),
             (self.accent, self.bg),
             (self.on_accent, self.accent),
             (self.error, self.bg),
         ]
     }
+}
+
+/// The run bar's picture of a run: the screen as an outline at its aspect ratio, fitted in a
+/// `box_w` x `box_h` box, and the source window inside it at its true size relative to the
+/// screen. Returns (outer, inner) sizes, or `None` when a size is unknown or too small to draw.
+pub fn scale_diagram(
+    source: (i32, i32),
+    screen: (i32, i32),
+    box_w: i32,
+    box_h: i32,
+) -> Option<((i32, i32), (i32, i32))> {
+    let ((sw, sh), (dw, dh)) = (source, screen);
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || box_w < 4 || box_h < 4 {
+        return None;
+    }
+    let (dw, dh, box_w, box_h) = (dw as i64, dh as i64, box_w as i64, box_h as i64);
+    // The largest outline with the screen's aspect that fits the box.
+    let (ow, oh) = if dw * box_h > dh * box_w {
+        (box_w, (dh * box_w / dw).max(1))
+    } else {
+        ((dw * box_h / dh).max(1), box_h)
+    };
+    if ow < 4 || oh < 4 {
+        return None;
+    }
+    // A source bigger than the screen still fits inside the outline; 2 px is the smallest
+    // that reads as a shape.
+    let iw = (sw as i64 * ow / dw).clamp(2, ow);
+    let ih = (sh as i64 * oh / dh).clamp(2, oh);
+    Some(((ow as i32, oh as i32), (iw as i32, ih as i32)))
 }
 
 /// The WCAG contrast ratio of two 0xRRGGBB colours.
@@ -634,6 +673,34 @@ mod tests {
         })
         .0;
         assert!(text.len() < 70 && text.contains("..."), "{text}");
+    }
+
+    #[test]
+    fn scale_diagram_keeps_proportions_and_fits() {
+        // 640x360 on 1920x1080 in a 54x30 box: the outline is 16:9 and the source a third.
+        assert_eq!(
+            scale_diagram((640, 360), (1920, 1080), 54, 30),
+            Some(((53, 30), (17, 10)))
+        );
+        // A super-wide screen is limited by the box's width.
+        let ((ow, oh), (iw, ih)) = scale_diagram((1280, 720), (5120, 1440), 54, 30).unwrap();
+        assert!(
+            ow == 54 && oh < 30 && iw <= ow && ih <= oh,
+            "{ow}x{oh} {iw}x{ih}"
+        );
+        // A source bigger than the screen stays inside the outline.
+        let ((ow, oh), (iw, ih)) = scale_diagram((4000, 3000), (1920, 1080), 54, 30).unwrap();
+        assert_eq!((iw, ih), (ow, oh));
+        // A tiny source is still drawn.
+        assert_eq!(
+            scale_diagram((1, 1), (1920, 1080), 54, 30).unwrap().1,
+            (2, 2)
+        );
+        // Unknown or degenerate sizes draw nothing.
+        assert_eq!(scale_diagram((0, 360), (1920, 1080), 54, 30), None);
+        assert_eq!(scale_diagram((640, 360), (1920, 0), 54, 30), None);
+        assert_eq!(scale_diagram((640, 360), (100_000, 10), 54, 30), None);
+        assert_eq!(scale_diagram((640, 360), (1920, 1080), 0, 30), None);
     }
 
     #[test]
