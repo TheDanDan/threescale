@@ -28,11 +28,11 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontIndirectW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
     DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetDC, GetDIBits,
-    GetMonitorInfoW, GetStockObject, GetSysColor, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
-    LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, NULL_BRUSH, NULL_PEN,
-    PAINTSTRUCT, PS_DOT, PS_INSIDEFRAME, Polygon, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-    RDW_INVALIDATE, RDW_UPDATENOW, Rectangle, RedrawWindow, ReleaseDC, RoundRect, SRCCOPY,
-    SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    GetMonitorInfoW, GetStockObject, GetSysColor, GetTextFaceW, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, NULL_BRUSH,
+    NULL_PEN, PAINTSTRUCT, PS_DOT, PS_INSIDEFRAME, Polygon, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
+    RDW_INVALIDATE, RDW_UPDATENOW, Rectangle, RedrawWindow, ReleaseDC, SRCCOPY, SYS_COLOR_INDEX,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Com::{
@@ -67,7 +67,7 @@ use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use crate::gui_model::{
     Ended, Log, Mode, Palette, Phase, SCALERS, Settings, Tone, View, WindowInfo, audio_delay_ms,
-    blended_count, listable, reselect, scaler_at, shorten, status,
+    blended_count, listable, reselect, scale_diagram, scaler_at, shorten, status,
 };
 use crate::session::{self, Session};
 
@@ -211,6 +211,8 @@ struct Look {
     run: RunState,
     /// The run bar's right side: what a run will do, or the window being scaled.
     detail: String,
+    /// The source window's and the screen's sizes, for the run bar's picture of the run.
+    sizes: Option<((i32, i32), (i32, i32))>,
     hint: HWND,
     status: HWND,
     log_view: HWND,
@@ -231,6 +233,7 @@ impl Default for Look {
             tone: Tone::Quiet,
             run: RunState::Start,
             detail: String::new(),
+            sizes: None,
             hint: HWND::default(),
             status: HWND::default(),
             log_view: HWND::default(),
@@ -615,17 +618,26 @@ impl App {
     fn relayout(&mut self) {
         let base = message_font_metrics(self.dpi);
         let body = unsafe { CreateFontIndirectW(&base) };
+        // Labels, card titles and the run bar are set in Bahnschrift where Windows has it
+        // (Windows 10 1709 and later), else in the message font, as before.
+        let display = display_face().map(|face| LOGFONTW {
+            lfFaceName: face,
+            // Bahnschrift is smaller on the same em than Segoe UI.
+            lfHeight: base.lfHeight * 11 / 10,
+            ..base
+        });
         let strong = unsafe {
             CreateFontIndirectW(&LOGFONTW {
                 lfWeight: 600,
-                ..base
+                ..display.unwrap_or(base)
             })
         };
+        let points = if display.is_some() { 16 } else { 14 };
         let big = unsafe {
             CreateFontIndirectW(&LOGFONTW {
-                lfHeight: -(14 * self.dpi as i32 / 72),
+                lfHeight: -(points * self.dpi as i32 / 72),
                 lfWeight: 600,
-                ..base
+                ..display.unwrap_or(base)
             })
         };
         for &(control, r, role) in &self.controls {
@@ -932,10 +944,10 @@ impl App {
             Phase::Running => RunState::Stop,
             Phase::Stopping | Phase::Closing => RunState::Stopping,
         };
-        let detail = match run {
-            RunState::Start => selected.map_or(String::new(), |s| target_size(s.0)),
-            RunState::Stop => shorten(&target, 36),
-            RunState::Stopping => String::new(),
+        let (detail, sizes) = match run {
+            RunState::Start => selected.map_or((String::new(), None), |s| target_size(s.0)),
+            RunState::Stop => (shorten(&target, 36), None),
+            RunState::Stopping => (String::new(), None),
         };
         let can_start = self.selected_window().is_some() && (self.hotkey || self.smoke.is_some());
         let enabled = match run {
@@ -948,6 +960,7 @@ impl App {
             look.tone = tone;
             look.run = run;
             look.detail = detail;
+            look.sizes = sizes;
         });
         unsafe {
             // The hint names the shortcut, which is wrong while another app holds it.
@@ -1359,15 +1372,19 @@ fn live_region(status: HWND) -> Option<IAccPropServices> {
     }
 }
 
-/// What a run on `handle` will do: its size and the size of the screen it will fill.
-fn target_size(handle: isize) -> String {
+/// The window and screen sizes, for the run bar.
+type Sizes = ((i32, i32), (i32, i32));
+
+/// What a run on `handle` will do: its size and the size of the screen it will fill, as text
+/// and as numbers.
+fn target_size(handle: isize) -> (String, Option<Sizes>) {
     let window = HWND(handle as _);
     unsafe {
         if !IsWindow(Some(window)).as_bool() {
-            return String::new();
+            return (String::new(), None);
         }
         if IsIconic(window).as_bool() {
-            return "Window is minimized".into();
+            return ("Window is minimized".into(), None);
         }
         let mut client = RECT::default();
         let mut info = MONITORINFO {
@@ -1378,17 +1395,17 @@ fn target_size(handle: isize) -> String {
         if GetClientRect(window, &mut client).is_err()
             || !GetMonitorInfoW(monitor, &mut info).as_bool()
         {
-            return String::new();
+            return (String::new(), None);
         }
         let (w, h) = (client.right - client.left, client.bottom - client.top);
         let screen = info.rcMonitor;
+        let (sw, sh) = (screen.right - screen.left, screen.bottom - screen.top);
         if w <= 0 || h <= 0 {
-            return String::new();
+            return (String::new(), None);
         }
-        format!(
-            "{w}\u{d7}{h} to {}\u{d7}{}",
-            screen.right - screen.left,
-            screen.bottom - screen.top
+        (
+            format!("{w}\u{d7}{h} to {sw}\u{d7}{sh}"),
+            Some(((w, h), (sw, sh))),
         )
     }
 }
@@ -1413,16 +1430,19 @@ fn system_color(index: SYS_COLOR_INDEX) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
-/// High contrast: the user's own colours, and no amber.
+/// High contrast: the user's own colours. The highlight colour is only guaranteed against
+/// its own text colour, so marks and text on the window use the window's text colour.
 fn system_palette() -> Palette {
     let (window, text) = (system_color(COLOR_WINDOW), system_color(COLOR_WINDOWTEXT));
     Palette {
         bg: window,
         surface: window,
+        select: window,
         line: text,
         text,
         muted: text,
         accent: system_color(COLOR_HIGHLIGHT),
+        accent_ink: text,
         on_accent: system_color(COLOR_HIGHLIGHTTEXT),
         error: text,
         disabled: system_color(COLOR_GRAYTEXT),
@@ -1484,6 +1504,38 @@ fn message_font_metrics(dpi: u32) -> LOGFONTW {
         );
     }
     metrics.lfMessageFont
+}
+
+/// Bahnschrift's face name, if Windows has it. GDI substitutes a missing face silently, so
+/// this asks which face a DC actually selected. Checked once.
+fn display_face() -> Option<[u16; 32]> {
+    static FACE: std::sync::OnceLock<Option<[u16; 32]>> = std::sync::OnceLock::new();
+    *FACE.get_or_init(|| {
+        let mut name = [0u16; 32];
+        for (slot, unit) in name.iter_mut().zip("Bahnschrift".encode_utf16()) {
+            *slot = unit;
+        }
+        let wanted = LOGFONTW {
+            lfHeight: -12,
+            lfWeight: 600,
+            lfFaceName: name,
+            ..Default::default()
+        };
+        unsafe {
+            let font = CreateFontIndirectW(&wanted);
+            let dc = GetDC(None);
+            let old = SelectObject(dc, font.into());
+            let mut got = [0u16; 32];
+            let length = GetTextFaceW(dc, Some(&mut got)).max(0) as usize;
+            SelectObject(dc, old);
+            ReleaseDC(None, dc);
+            let _ = DeleteObject(font.into());
+            let got = String::from_utf16_lossy(&got[..length.min(32)]);
+            got.trim_end_matches('\0')
+                .starts_with("Bahnschrift")
+                .then_some(name)
+        }
+    })
 }
 
 fn create_main_window() -> Result<HWND> {
@@ -1568,32 +1620,148 @@ impl Buffer {
     }
 }
 
-/// A rounded rectangle filled with `fill`, with an optional border of (colour, width).
-fn round_rect(dc: HDC, rect: RECT, radius: i32, fill: u32, border: Option<(u32, i32)>) {
+/// The eight corners of `rect` with each corner cut at 45 degrees by `cut` pixels.
+fn chamfer_points(rect: RECT, cut: i32) -> [POINT; 8] {
+    let cut = clamp_cut(rect, cut);
+    let (l, t, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
+    [
+        POINT { x: l + cut, y: t },
+        POINT { x: r - cut, y: t },
+        POINT { x: r, y: t + cut },
+        POINT { x: r, y: b - cut },
+        POINT { x: r - cut, y: b },
+        POINT { x: l + cut, y: b },
+        POINT { x: l, y: b - cut },
+        POINT { x: l, y: t + cut },
+    ]
+}
+
+/// A cut no larger than half the shorter side.
+fn clamp_cut(rect: RECT, cut: i32) -> i32 {
+    cut.min((rect.right - rect.left) / 2)
+        .min((rect.bottom - rect.top) / 2)
+        .max(0)
+}
+
+/// A filled polygon with no outline.
+fn polygon(dc: HDC, points: &[POINT], fill: u32) {
     unsafe {
         let brush = CreateSolidBrush(colorref(fill));
-        // An inside-frame pen keeps every edge of the border inside `rect`. A null pen
-        // fills one pixel short on the right and bottom, so that rectangle grows by one.
-        let (pen, grow) = match border {
-            Some((colour, width)) => (CreatePen(PS_INSIDEFRAME, width, colorref(colour)).into(), 0),
-            None => (GetStockObject(NULL_PEN), 1),
-        };
         let old_brush = SelectObject(dc, brush.into());
-        let old_pen = SelectObject(dc, pen);
-        let _ = RoundRect(
-            dc,
-            rect.left,
-            rect.top,
-            rect.right + grow,
-            rect.bottom + grow,
-            radius * 2,
-            radius * 2,
-        );
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        let _ = Polygon(dc, points);
         SelectObject(dc, old_brush);
         SelectObject(dc, old_pen);
         let _ = DeleteObject(brush.into());
-        if border.is_some() {
-            let _ = DeleteObject(pen);
+    }
+}
+
+/// A rectangle with its corners cut at 45 degrees, like a step on a pixel grid. A border is
+/// drawn as a filled outer shape with the fill inset over it, which keeps the diagonals as
+/// even as the straight edges (a GDI pen leaves them ragged).
+fn chamfer(dc: HDC, rect: RECT, cut: i32, fill: u32, border: Option<(u32, i32)>) {
+    match border {
+        Some((colour, width)) => {
+            polygon(dc, &chamfer_points(rect, cut), colour);
+            // Keeps the border's width even along the diagonals: a border of width w moves
+            // a 45 degree cut in by (2 - sqrt 2) w, about 0.586 w.
+            let cut = clamp_cut(rect, cut);
+            let inner_cut = (cut - (width * 586 + 500) / 1000).max(0);
+            polygon(dc, &chamfer_points(inset(rect, width), inner_cut), fill);
+        }
+        None => polygon(dc, &chamfer_points(rect, cut), fill),
+    }
+}
+
+/// A solid rectangle.
+fn block(dc: HDC, rect: RECT, colour: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(colorref(colour));
+        FillRect(dc, &rect, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+/// A rectangle's outline, `width` pixels thick, inside `rect`.
+fn frame(dc: HDC, rect: RECT, width: i32, colour: u32) {
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = rect;
+    for side in [
+        RECT {
+            left,
+            top,
+            right,
+            bottom: top + width,
+        },
+        RECT {
+            left,
+            top: bottom - width,
+            right,
+            bottom,
+        },
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom,
+        },
+        RECT {
+            left: right - width,
+            top,
+            right,
+            bottom,
+        },
+    ] {
+        block(dc, side, colour);
+    }
+}
+
+/// A rectangle from its top-left corner and size.
+fn rect_at(x: i32, y: i32, width: i32, height: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
+    }
+}
+
+/// What a mode does, drawn on a grid of `unit`-pixel cells, 14 by 10 cells, from (x, y).
+/// Chosen: the shapes are solid. Not chosen: outlines only. The hollow parts (the new
+/// frame in Games) stay hollow either way, because they carry the meaning.
+fn pictogram(dc: HDC, mode: Mode, x: i32, y: i32, unit: i32, colour: u32, chosen: bool) {
+    let cell = |cx: i32, cy: i32, w: i32, h: i32| {
+        rect_at(x + cx * unit, y + cy * unit, w * unit, h * unit)
+    };
+    let shape = |rect: RECT, solid: bool| {
+        if solid {
+            block(dc, rect, colour);
+        } else {
+            frame(dc, rect, unit, colour);
+        }
+    };
+    match mode {
+        // A small picture in the top-left corner of a big screen, as in the run bar.
+        Mode::ScaleOnly => {
+            frame(dc, cell(0, 0, 14, 10), unit, colour);
+            shape(cell(1, 1, 5, 4), chosen);
+        }
+        // Two real frames with a generated one between them, smaller and always hollow.
+        Mode::Games => {
+            shape(cell(0, 0, 4, 10), chosen);
+            frame(dc, cell(5, 2, 4, 6), unit, colour);
+            shape(cell(10, 0, 4, 10), chosen);
+        }
+        // A picture over evenly paced ticks.
+        Mode::Video => {
+            shape(cell(0, 0, 14, 6), chosen);
+            for i in 0..5 {
+                block(dc, cell(3 * i, 8, 2, 2), colour);
+            }
         }
     }
 }
@@ -1689,32 +1857,47 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
     unsafe {
         FillRect(dc, &all, look.bg);
     }
-    let accent = if disabled { p.disabled } else { p.accent };
+    // In high contrast `muted` and `line` are the same colour, so hover and the chosen card
+    // differ from a plain card by border width: 1, 2 and 3 px.
+    let same_lines = p.muted == p.line;
+    let hover_width = if same_lines { s(2) } else { s(1) };
+    let chosen_width = if same_lines { s(3) } else { s(2) };
     let border = if checked && disabled {
-        // During a run the chosen card stays quiet; its filled ring still shows the choice.
+        // During a run the chosen card stays quiet; its solid pictogram still shows the choice.
         (p.line, s(2))
     } else if checked {
-        (accent, s(2))
+        // `accent_ink`: high contrast guarantees it against the window colour.
+        (p.accent_ink, chosen_width)
     } else if has(CDIS_HOT) && !disabled {
-        (p.muted, s(1))
+        (p.muted, hover_width)
     } else {
         (p.line, s(1))
     };
-    round_rect(dc, all, s(6), p.surface, Some(border));
-    // The radio: a ring, filled when chosen.
-    let size = s(16);
-    let ring = RECT {
-        left: s(16),
-        top: (height - size) / 2,
-        right: s(16) + size,
-        bottom: (height + size) / 2,
+    let fill = if checked && !disabled {
+        p.select
+    } else {
+        p.surface
     };
-    let ring_colour = if checked { accent } else { p.muted };
-    ellipse(dc, ring, None, Some((ring_colour, s(2).max(1))));
-    if checked {
-        ellipse(dc, inset(ring, s(4)), Some(accent), None);
-    }
-    let left = s(44);
+    chamfer(dc, all, s(6), fill, Some(border));
+    // The pictogram takes the radio's place: 14 by 10 cells of 2 px at 96 DPI.
+    let unit = s(2).max(1);
+    let colour = if disabled {
+        p.disabled
+    } else if checked {
+        p.accent_ink
+    } else {
+        p.muted
+    };
+    pictogram(
+        dc,
+        mode,
+        s(16),
+        (height - 10 * unit) / 2,
+        unit,
+        colour,
+        checked,
+    );
+    let left = s(56);
     let title_colour = if disabled { p.disabled } else { p.text };
     text(
         dc,
@@ -1743,7 +1926,8 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
         DT_LEFT.0,
     );
     if has(CDIS_FOCUS) && has(CDIS_SHOWKEYBOARDCUES) {
-        focus_ring(dc, inset(all, s(4)), p.text);
+        // Clear of the 6 px cut corners and a border of up to 3 px.
+        focus_ring(dc, inset(all, s(6)), p.text);
     }
     buffer.finish(draw.hdc, draw.rc.left, draw.rc.top);
 }
@@ -1771,35 +1955,32 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
     let (fill, border, ink, detail_ink) = match look.run {
         RunState::Start if !disabled => (
             p.accent,
-            hot.then_some((p.text, s(2))),
+            hot.then_some((p.on_accent, s(2))),
             p.on_accent,
             p.on_accent,
         ),
-        // Hover changes the fill (to `bg`, a checked text pair); the amber border stays.
+        // Hover changes the fill (to `bg`, a checked text pair) and, where `bg` and
+        // `surface` are one colour (high contrast), the border; the accent border stays.
         RunState::Stop => (
             if hot { p.bg } else { p.surface },
-            Some((p.accent, s(2))),
-            p.accent,
+            Some((
+                p.accent_ink,
+                if hot && p.bg == p.surface { s(3) } else { s(2) },
+            )),
+            p.accent_ink,
             p.muted,
         ),
         RunState::Start | RunState::Stopping => {
             (p.surface, Some((p.line, s(1))), p.disabled, p.disabled)
         }
     };
-    round_rect(dc, all, s(8), fill, border);
+    chamfer(dc, all, s(10), fill, border);
     // Pressed: the content moves down a pixel.
     let push = if has(CDIS_SELECTED) { s(1) } else { 0 };
     let middle = height / 2 + push;
     let glyph_left = s(22);
-    let brush_pen = |colour: u32| unsafe {
-        let brush = CreateSolidBrush(colorref(colour));
-        let old_brush = SelectObject(dc, brush.into());
-        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        (brush, old_brush, old_pen)
-    };
     match look.run {
-        RunState::Start => unsafe {
-            let (brush, old_brush, old_pen) = brush_pen(ink);
+        RunState::Start => {
             let half = s(8);
             let points = [
                 POINT {
@@ -1815,24 +1996,14 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
                     y: middle + half,
                 },
             ];
-            let _ = Polygon(dc, &points);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            let _ = DeleteObject(brush.into());
-        },
+            polygon(dc, &points, ink);
+        }
         RunState::Stop => {
             let half = s(6);
-            round_rect(
+            block(
                 dc,
-                RECT {
-                    left: glyph_left,
-                    top: middle - half,
-                    right: glyph_left + 2 * half,
-                    bottom: middle + half,
-                },
-                s(2),
+                rect_at(glyph_left, middle - half, 2 * half, 2 * half),
                 ink,
-                None,
             );
         }
         RunState::Stopping => {}
@@ -1860,6 +2031,30 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
         },
         DT_LEFT.0,
     );
+    // On Start, a picture of the run: the screen as an outline, the window inside it at its
+    // true size. The numbers beside it say the same in words.
+    let mut detail_right = width - s(20);
+    let diagram = match (look.run, look.sizes) {
+        (RunState::Start, Some((source, screen))) => {
+            scale_diagram(source, screen, s(54), height - s(24))
+        }
+        _ => None,
+    };
+    if let Some(((ow, oh), (iw, ih))) = diagram {
+        let line = s(2).max(1);
+        let outer = rect_at(detail_right - ow, middle - oh / 2, ow, oh);
+        frame(dc, outer, line, detail_ink);
+        // The window sits where a picture starts, at the screen's top-left corner.
+        // Kept short of the far edges, so a window as big as the screen still reads as two
+        // shapes.
+        let fit = |inner: i32, outer: i32| inner.min(outer - 2 * line).max(line * 2).min(outer);
+        block(
+            dc,
+            rect_at(outer.left, outer.top, fit(iw, ow), fit(ih, oh)),
+            detail_ink,
+        );
+        detail_right = outer.left - s(12);
+    }
     text(
         dc,
         look.body,
@@ -1868,13 +2063,14 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
         RECT {
             left: s(150),
             top: push,
-            right: width - s(20),
+            right: detail_right,
             bottom: height + push,
         },
         DT_RIGHT.0,
     );
     if has(CDIS_FOCUS) && has(CDIS_SHOWKEYBOARDCUES) {
-        focus_ring(dc, inset(all, s(5)), ink);
+        // Clear of the 10 px cut corners.
+        focus_ring(dc, inset(all, s(7)), ink);
     }
     buffer.finish(draw.hdc, draw.rc.left, draw.rc.top);
 }
@@ -1894,7 +2090,7 @@ fn paint_window(window: HWND) {
         let p = &look.palette;
         let colour = match look.tone {
             Tone::Quiet => p.muted,
-            Tone::Active => p.accent,
+            Tone::Active => p.accent_ink,
             Tone::Error => p.error,
         };
         let s = |v| look.scale(v);
@@ -1911,13 +2107,14 @@ fn paint_window(window: HWND) {
         );
         if look.log_shown {
             // A one-pixel frame in `line` around the log, just outside it.
-            let frame = RECT {
+            let around = RECT {
                 left: s(LOG.x) - 1,
                 top: s(LOG.y) - 1,
                 right: s(LOG.x + LOG.w) + 1,
                 bottom: s(LOG.y + LOG.h) + 1,
             };
-            round_rect(buffer.dc, frame, 0, p.surface, Some((p.line, 1)));
+            block(buffer.dc, around, p.surface);
+            frame(buffer.dc, around, 1, p.line);
         }
         buffer.finish(dc, 0, 0);
     });
