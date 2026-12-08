@@ -116,6 +116,11 @@ fidelity and design, Opus).
 | 3 | A | none | Card focus ring inset 6 px, clear of a 3 px border; one flag for the high-contrast widths |
 | 3 | B | none | (no changes needed) |
 | 3 | C | none | Same focus ring fix and its comment; dead `disabled` arm of the border colour removed |
+| 4 | A | none | (no changes needed) |
+| 4 | B | none | (no changes needed) |
+| 4 | C | none | (no changes needed) |
+
+Before and after screenshots from CI are in `docs/plans/pr-18/`.
 
 Left as is: disabled text stays exempt from 4.5:1 as in PR 17; the log's last line touching its frame is from PR 17;
 CI's running screenshot catches the Stop bar under the pointer.
