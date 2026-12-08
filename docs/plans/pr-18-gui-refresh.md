@@ -113,6 +113,9 @@ fidelity and design, Opus).
 | 2 | A | none | (no changes needed) |
 | 2 | B | none | Chosen card border 3 px where hover is 2 px (high contrast) |
 | 2 | C | none | Chosen card and Stop borders in `accent_ink`; card focus ring inset 5 px |
+| 3 | A | none | Card focus ring inset 6 px, clear of a 3 px border; one flag for the high-contrast widths |
+| 3 | B | none | (no changes needed) |
+| 3 | C | none | Same focus ring fix and its comment; dead `disabled` arm of the border colour removed |
 
 Left as is: disabled text stays exempt from 4.5:1 as in PR 17; the log's last line touching its frame is from PR 17;
 CI's running screenshot catches the Stop bar under the pointer.

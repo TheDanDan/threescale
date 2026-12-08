@@ -1857,17 +1857,17 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
     unsafe {
         FillRect(dc, &all, look.bg);
     }
-    // Borders and marks on the card use `accent_ink`, which high contrast guarantees
-    // against the window colour.
-    let accent = if disabled { p.disabled } else { p.accent_ink };
-    // In high contrast `muted` and `line` are the same colour, so hover thickens the border.
-    let hover_width = if p.muted == p.line { s(2) } else { s(1) };
+    // In high contrast `muted` and `line` are the same colour, so hover and the chosen card
+    // differ from a plain card by border width: 1, 2 and 3 px.
+    let same_lines = p.muted == p.line;
+    let hover_width = if same_lines { s(2) } else { s(1) };
+    let chosen_width = if same_lines { s(3) } else { s(2) };
     let border = if checked && disabled {
         // During a run the chosen card stays quiet; its solid pictogram still shows the choice.
         (p.line, s(2))
     } else if checked {
-        // Thicker than hover where hover is 2 px too.
-        (accent, if p.muted == p.line { s(3) } else { s(2) })
+        // `accent_ink`: high contrast guarantees it against the window colour.
+        (p.accent_ink, chosen_width)
     } else if has(CDIS_HOT) && !disabled {
         (p.muted, hover_width)
     } else {
@@ -1926,8 +1926,8 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
         DT_LEFT.0,
     );
     if has(CDIS_FOCUS) && has(CDIS_SHOWKEYBOARDCUES) {
-        // Clear of the 6 px cut corners and their 2 px border.
-        focus_ring(dc, inset(all, s(5)), p.text);
+        // Clear of the 6 px cut corners and a border of up to 3 px.
+        focus_ring(dc, inset(all, s(6)), p.text);
     }
     buffer.finish(draw.hdc, draw.rc.left, draw.rc.top);
 }
