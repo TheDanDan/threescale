@@ -340,6 +340,9 @@ pub struct Palette {
     pub muted: u32,
     /// The selected mode and the run bar.
     pub accent: u32,
+    /// The accent as text or a mark on `bg`, `surface` or `select`. The same as `accent`
+    /// except in high contrast.
+    pub accent_ink: u32,
     /// Text on an accent fill.
     pub on_accent: u32,
     pub error: u32,
@@ -357,6 +360,7 @@ impl Palette {
         text: 0xECEEF8,
         muted: 0xA5AACA,
         accent: 0x52D3DC,
+        accent_ink: 0x52D3DC,
         on_accent: 0x0E1224,
         error: 0xFF8F86,
         disabled: 0x7F84A3,
@@ -370,6 +374,7 @@ impl Palette {
         text: 0x161A2E,
         muted: 0x4F5679,
         accent: 0x006D77,
+        accent_ink: 0x006D77,
         on_accent: 0xFFFFFF,
         error: 0xB42318,
         disabled: 0x8A8FA8,
@@ -377,7 +382,7 @@ impl Palette {
 
     /// Every (text, background) pair the window draws.
     #[cfg(test)]
-    pub fn text_pairs(&self) -> [(u32, u32); 11] {
+    pub fn text_pairs(&self) -> [(u32, u32); 14] {
         [
             (self.text, self.bg),
             (self.text, self.surface),
@@ -387,6 +392,9 @@ impl Palette {
             (self.muted, self.select),
             (self.accent, self.surface),
             (self.accent, self.select),
+            (self.accent_ink, self.surface),
+            (self.accent_ink, self.select),
+            (self.accent_ink, self.bg),
             (self.accent, self.bg),
             (self.on_accent, self.accent),
             (self.error, self.bg),

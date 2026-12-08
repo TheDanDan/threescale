@@ -31,8 +31,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetStockObject, GetSysColor, GetTextFaceW, HBRUSH, HDC, HFONT, HGDIOBJ,
     InvalidateRect, LOGFONTW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, NULL_BRUSH,
     NULL_PEN, PAINTSTRUCT, PS_DOT, PS_INSIDEFRAME, Polygon, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-    RDW_INVALIDATE, RDW_UPDATENOW, Rectangle, RedrawWindow, ReleaseDC, RoundRect, SRCCOPY,
-    SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    RDW_INVALIDATE, RDW_UPDATENOW, Rectangle, RedrawWindow, ReleaseDC, SRCCOPY, SYS_COLOR_INDEX,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Com::{
@@ -1430,7 +1430,8 @@ fn system_color(index: SYS_COLOR_INDEX) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
-/// High contrast: the user's own colours, and no amber.
+/// High contrast: the user's own colours. The highlight colour is only guaranteed against
+/// its own text colour, so marks and text on the window use the window's text colour.
 fn system_palette() -> Palette {
     let (window, text) = (system_color(COLOR_WINDOW), system_color(COLOR_WINDOWTEXT));
     Palette {
@@ -1441,6 +1442,7 @@ fn system_palette() -> Palette {
         text,
         muted: text,
         accent: system_color(COLOR_HIGHLIGHT),
+        accent_ink: text,
         on_accent: system_color(COLOR_HIGHLIGHTTEXT),
         error: text,
         disabled: system_color(COLOR_GRAYTEXT),
@@ -1515,6 +1517,7 @@ fn display_face() -> Option<[u16; 32]> {
         }
         let wanted = LOGFONTW {
             lfHeight: -12,
+            lfWeight: 600,
             lfFaceName: name,
             ..Default::default()
         };
@@ -1529,7 +1532,7 @@ fn display_face() -> Option<[u16; 32]> {
             let _ = DeleteObject(font.into());
             let got = String::from_utf16_lossy(&got[..length.min(32)]);
             got.trim_end_matches('\0')
-                .eq_ignore_ascii_case("Bahnschrift")
+                .starts_with("Bahnschrift")
                 .then_some(name)
         }
     })
@@ -1617,42 +1620,9 @@ impl Buffer {
     }
 }
 
-/// A rounded rectangle filled with `fill`, with an optional border of (colour, width).
-fn round_rect(dc: HDC, rect: RECT, radius: i32, fill: u32, border: Option<(u32, i32)>) {
-    unsafe {
-        let brush = CreateSolidBrush(colorref(fill));
-        // An inside-frame pen keeps every edge of the border inside `rect`. A null pen
-        // fills one pixel short on the right and bottom, so that rectangle grows by one.
-        let (pen, grow) = match border {
-            Some((colour, width)) => (CreatePen(PS_INSIDEFRAME, width, colorref(colour)).into(), 0),
-            None => (GetStockObject(NULL_PEN), 1),
-        };
-        let old_brush = SelectObject(dc, brush.into());
-        let old_pen = SelectObject(dc, pen);
-        let _ = RoundRect(
-            dc,
-            rect.left,
-            rect.top,
-            rect.right + grow,
-            rect.bottom + grow,
-            radius * 2,
-            radius * 2,
-        );
-        SelectObject(dc, old_brush);
-        SelectObject(dc, old_pen);
-        let _ = DeleteObject(brush.into());
-        if border.is_some() {
-            let _ = DeleteObject(pen);
-        }
-    }
-}
-
 /// The eight corners of `rect` with each corner cut at 45 degrees by `cut` pixels.
 fn chamfer_points(rect: RECT, cut: i32) -> [POINT; 8] {
-    let cut = cut
-        .min((rect.right - rect.left) / 2)
-        .min((rect.bottom - rect.top) / 2)
-        .max(0);
+    let cut = clamp_cut(rect, cut);
     let (l, t, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
     [
         POINT { x: l + cut, y: t },
@@ -1664,6 +1634,13 @@ fn chamfer_points(rect: RECT, cut: i32) -> [POINT; 8] {
         POINT { x: l, y: b - cut },
         POINT { x: l, y: t + cut },
     ]
+}
+
+/// A cut no larger than half the shorter side.
+fn clamp_cut(rect: RECT, cut: i32) -> i32 {
+    cut.min((rect.right - rect.left) / 2)
+        .min((rect.bottom - rect.top) / 2)
+        .max(0)
 }
 
 /// A filled polygon with no outline.
@@ -1686,8 +1663,10 @@ fn chamfer(dc: HDC, rect: RECT, cut: i32, fill: u32, border: Option<(u32, i32)>)
     match border {
         Some((colour, width)) => {
             polygon(dc, &chamfer_points(rect, cut), colour);
-            // Keeps the border's width even along the diagonals: tan(22.5 degrees) is 0.41.
-            let inner_cut = cut - width * 41 / 100;
+            // Keeps the border's width even along the diagonals: a border of width w moves
+            // a 45 degree cut in by (2 - sqrt 2) w, about 0.586 w.
+            let cut = clamp_cut(rect, cut);
+            let inner_cut = (cut - (width * 586 + 500) / 1000).max(0);
             polygon(dc, &chamfer_points(inset(rect, width), inner_cut), fill);
         }
         None => polygon(dc, &chamfer_points(rect, cut), fill),
@@ -1766,15 +1745,15 @@ fn pictogram(dc: HDC, mode: Mode, x: i32, y: i32, unit: i32, colour: u32, chosen
         }
     };
     match mode {
-        // A small picture in the corner of a big screen.
+        // A small picture in the top-left corner of a big screen, as in the run bar.
         Mode::ScaleOnly => {
             frame(dc, cell(0, 0, 14, 10), unit, colour);
-            shape(cell(2, 4, 5, 4), chosen);
+            shape(cell(1, 1, 5, 4), chosen);
         }
-        // Two real frames with a generated one between them.
+        // Two real frames with a generated one between them, smaller and always hollow.
         Mode::Games => {
             shape(cell(0, 0, 4, 10), chosen);
-            frame(dc, cell(5, 0, 4, 10), unit, colour);
+            frame(dc, cell(5, 2, 4, 6), unit, colour);
             shape(cell(10, 0, 4, 10), chosen);
         }
         // A picture over evenly paced ticks.
@@ -1879,13 +1858,15 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
         FillRect(dc, &all, look.bg);
     }
     let accent = if disabled { p.disabled } else { p.accent };
+    // In high contrast `muted` and `line` are the same colour, so hover thickens the border.
+    let hover_width = if p.muted == p.line { s(2) } else { s(1) };
     let border = if checked && disabled {
         // During a run the chosen card stays quiet; its solid pictogram still shows the choice.
         (p.line, s(2))
     } else if checked {
         (accent, s(2))
     } else if has(CDIS_HOT) && !disabled {
-        (p.muted, s(1))
+        (p.muted, hover_width)
     } else {
         (p.line, s(1))
     };
@@ -1897,7 +1878,13 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
     chamfer(dc, all, s(6), fill, Some(border));
     // The pictogram takes the radio's place: 14 by 10 cells of 2 px at 96 DPI.
     let unit = s(2).max(1);
-    let colour = if checked { accent } else { p.muted };
+    let colour = if disabled {
+        p.disabled
+    } else if checked {
+        p.accent_ink
+    } else {
+        p.muted
+    };
     pictogram(
         dc,
         mode,
@@ -1964,15 +1951,16 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
     let (fill, border, ink, detail_ink) = match look.run {
         RunState::Start if !disabled => (
             p.accent,
-            hot.then_some((p.text, s(2))),
+            hot.then_some((p.on_accent, s(2))),
             p.on_accent,
             p.on_accent,
         ),
-        // Hover changes the fill (to `bg`, a checked text pair); the amber border stays.
+        // Hover changes the fill (to `bg`, a checked text pair) and, where `bg` and
+        // `surface` are one colour (high contrast), the border; the accent border stays.
         RunState::Stop => (
             if hot { p.bg } else { p.surface },
-            Some((p.accent, s(2))),
-            p.accent,
+            Some((p.accent, if hot && p.bg == p.surface { s(3) } else { s(2) })),
+            p.accent_ink,
             p.muted,
         ),
         RunState::Start | RunState::Stopping => {
@@ -1984,15 +1972,8 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
     let push = if has(CDIS_SELECTED) { s(1) } else { 0 };
     let middle = height / 2 + push;
     let glyph_left = s(22);
-    let brush_pen = |colour: u32| unsafe {
-        let brush = CreateSolidBrush(colorref(colour));
-        let old_brush = SelectObject(dc, brush.into());
-        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        (brush, old_brush, old_pen)
-    };
     match look.run {
-        RunState::Start => unsafe {
-            let (brush, old_brush, old_pen) = brush_pen(ink);
+        RunState::Start => {
             let half = s(8);
             let points = [
                 POINT {
@@ -2008,11 +1989,8 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
                     y: middle + half,
                 },
             ];
-            let _ = Polygon(dc, &points);
-            SelectObject(dc, old_brush);
-            SelectObject(dc, old_pen);
-            let _ = DeleteObject(brush.into());
-        },
+            polygon(dc, &points, ink);
+        }
         RunState::Stop => {
             let half = s(6);
             block(
@@ -2060,9 +2038,12 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
         let outer = rect_at(detail_right - ow, middle - oh / 2, ow, oh);
         frame(dc, outer, line, detail_ink);
         // The window sits where a picture starts, at the screen's top-left corner.
+        // Kept short of the far edges, so a window as big as the screen still reads as two
+        // shapes.
+        let fit = |inner: i32, outer: i32| inner.min(outer - 2 * line).max(line * 2).min(outer);
         block(
             dc,
-            rect_at(outer.left, outer.top, iw.max(line * 2), ih.max(line * 2)),
+            rect_at(outer.left, outer.top, fit(iw, ow), fit(ih, oh)),
             detail_ink,
         );
         detail_right = outer.left - s(12);
@@ -2081,7 +2062,8 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
         DT_RIGHT.0,
     );
     if has(CDIS_FOCUS) && has(CDIS_SHOWKEYBOARDCUES) {
-        focus_ring(dc, inset(all, s(5)), ink);
+        // Clear of the 10 px cut corners.
+        focus_ring(dc, inset(all, s(7)), ink);
     }
     buffer.finish(draw.hdc, draw.rc.left, draw.rc.top);
 }
@@ -2101,7 +2083,7 @@ fn paint_window(window: HWND) {
         let p = &look.palette;
         let colour = match look.tone {
             Tone::Quiet => p.muted,
-            Tone::Active => p.accent,
+            Tone::Active => p.accent_ink,
             Tone::Error => p.error,
         };
         let s = |v| look.scale(v);
@@ -2118,13 +2100,14 @@ fn paint_window(window: HWND) {
         );
         if look.log_shown {
             // A one-pixel frame in `line` around the log, just outside it.
-            let frame = RECT {
+            let around = RECT {
                 left: s(LOG.x) - 1,
                 top: s(LOG.y) - 1,
                 right: s(LOG.x + LOG.w) + 1,
                 bottom: s(LOG.y + LOG.h) + 1,
             };
-            round_rect(buffer.dc, frame, 0, p.surface, Some((p.line, 1)));
+            block(buffer.dc, around, p.surface);
+            frame(buffer.dc, around, 1, p.line);
         }
         buffer.finish(dc, 0, 0);
     });
