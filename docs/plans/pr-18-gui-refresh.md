@@ -99,3 +99,20 @@ Folded in above or in the code:
 - `text_pairs` now covers `text` and `muted` on `select` and `accent` on `select`.
 - Accepted, as in PR 17: unselected card borders (`line`) are under 3:1 against the background. A card is not the
   control's only boundary cue: its fill differs from the background and its title names it.
+
+## Interrogate
+
+Three adversaries per round: A (GDI and Win32 correctness, Sonnet), B (accessibility and themes, Sonnet), C (plan
+fidelity and design, Opus).
+
+| Round | Adversary | Blocking | Folded in |
+|---|---|---|---|
+| 1 | A | none | Chamfer inner cut uses (2 - sqrt 2) w from the clamped cut; diagram block clamped to its outline; font probe at weight 600, matching any "Bahnschrift" face name |
+| 1 | B | none | Start hover border in `on_accent`; new `accent_ink` (the window's text colour in high contrast) for the Stop label, status dot and chosen pictogram; 2 px hover in high contrast; run bar focus ring clear of the cut corners |
+| 1 | C | none | Games' generated frame is smaller and always hollow; pictograms of cards that are off use `disabled`; Scale only's window anchored top-left like the run bar; `round_rect` and `brush_pen` removed; stale "amber" comments |
+| 2 | A | none | (no changes needed) |
+| 2 | B | none | Chosen card border 3 px where hover is 2 px (high contrast) |
+| 2 | C | none | Chosen card and Stop borders in `accent_ink`; card focus ring inset 5 px |
+
+Left as is: disabled text stays exempt from 4.5:1 as in PR 17; the log's last line touching its frame is from PR 17;
+CI's running screenshot catches the Stop bar under the pointer.

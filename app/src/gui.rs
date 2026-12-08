@@ -1857,14 +1857,17 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
     unsafe {
         FillRect(dc, &all, look.bg);
     }
-    let accent = if disabled { p.disabled } else { p.accent };
+    // Borders and marks on the card use `accent_ink`, which high contrast guarantees
+    // against the window colour.
+    let accent = if disabled { p.disabled } else { p.accent_ink };
     // In high contrast `muted` and `line` are the same colour, so hover thickens the border.
     let hover_width = if p.muted == p.line { s(2) } else { s(1) };
     let border = if checked && disabled {
         // During a run the chosen card stays quiet; its solid pictogram still shows the choice.
         (p.line, s(2))
     } else if checked {
-        (accent, s(2))
+        // Thicker than hover where hover is 2 px too.
+        (accent, if p.muted == p.line { s(3) } else { s(2) })
     } else if has(CDIS_HOT) && !disabled {
         (p.muted, hover_width)
     } else {
@@ -1923,7 +1926,8 @@ fn paint_card(look: &Look, draw: &NMCUSTOMDRAW, mode: Mode) {
         DT_LEFT.0,
     );
     if has(CDIS_FOCUS) && has(CDIS_SHOWKEYBOARDCUES) {
-        focus_ring(dc, inset(all, s(4)), p.text);
+        // Clear of the 6 px cut corners and their 2 px border.
+        focus_ring(dc, inset(all, s(5)), p.text);
     }
     buffer.finish(draw.hdc, draw.rc.left, draw.rc.top);
 }
@@ -1959,7 +1963,10 @@ fn paint_run_bar(look: &Look, draw: &NMCUSTOMDRAW) {
         // `surface` are one colour (high contrast), the border; the accent border stays.
         RunState::Stop => (
             if hot { p.bg } else { p.surface },
-            Some((p.accent, if hot && p.bg == p.surface { s(3) } else { s(2) })),
+            Some((
+                p.accent_ink,
+                if hot && p.bg == p.surface { s(3) } else { s(2) },
+            )),
             p.accent_ink,
             p.muted,
         ),
